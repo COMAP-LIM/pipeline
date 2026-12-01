@@ -504,7 +504,6 @@ parser.add_argument(
 ### Please do set ###
 parser.add_argument("--accept_data_id_string", type=str, default="")
 parser.add_argument("--jk_data_string", type=str, default="")
-parser.add_argument("--scan_stats_from_file", type=str2bool, default=False)
 parser.add_argument(
     "--jk_def_file",
     type=str,
