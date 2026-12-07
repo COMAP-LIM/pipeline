@@ -101,7 +101,6 @@ All files are written to `accept_data_folder`, one per field.
 | `scan_list` | (n_scans) | Scan IDs |
 | `scan_data` | (n_scans, 20 feeds, 4 sidebands, n_stats) | The statistics |
 | `stats_list` | (n_stats) | Name of each statistic (last axis of `scan_data`) |
-| `runID` | scalar | Run number |
 | `params/` | | All parameters of the run |
 
 `jk_data_<accept_data_id_string>_<jk_data_string>_<field>.h5` (from accept_mod.py), read by tod2comap:
@@ -109,12 +108,12 @@ All files are written to `accept_data_folder`, one per field.
 |---|---|---|
 | `scan_list` | (n_scans) | Scan IDs |
 | `accept_list` | (n_scans, 20, 4) | True if the scan/feed/sideband passes all cuts |
-| `reject_reason` | (n_scans, 20, 4, 100) | True for each statistic that rejected the data (index = position in `stats_list`) |
+| `reject_reason` | (n_scans, 20, 4, n_stats) | True for each statistic that rejected the data (index = position in `stats_list`) |
 | `acceptrates` | (n_stats + 1) | Fraction of data left after each cut is applied, in order |
 | `jk_list` | (n_scans, 20, 4) | Split bit-flags. 0 means rejected. For accepted data bit 0 is set, and bit n tells which half of the n-th split the data belong to |
 | `split_list` | (n_splits) | Names of the splits, in bit order (bit 1 = first name) |
 | `cutoff_list` | (n_splits, 20, 4) | Value of the statistic where each split divides the data, per feed and sideband |
-| `stats_list`, `runID`, `params/` | | As in the scan database |
+| `stats_list`, `params/` | | As in the scan database |
 
 With `--make_accept_mod_plots True`, plots are saved in `accept_data_folder/plots/<field>/`.
 

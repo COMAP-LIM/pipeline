@@ -7,6 +7,13 @@ The data selection and split flags are made afterwards from this file by accept_
 
 Run with MPI, e.g.: mpirun -n 64 python -u -m mpi4py accept_mod/make_scan_data.py -p <param file>
 """
+import os
+os.environ["OMP_NUM_THREADS"] = "1"  # one thread per MPI process; must be set before numpy loads
+import sys
+import importlib.util
+import time
+import warnings
+from types import SimpleNamespace
 import h5py
 import numpy as np
 import numpy.fft as fft
@@ -17,75 +24,56 @@ import astropy.coordinates as coord
 import astropy.units as u
 from astropy.coordinates import SkyCoord
 from astropy.coordinates import solar_system_ephemeris, get_body, AltAz
-from scipy.interpolate import CubicSpline
 import healpy as hp
-import os
-import sys
-import importlib
-import time
-import warnings
 from tqdm import tqdm
 from mpi4py import MPI
-
 from pixell import utils
 
-# Suppress numpy divide-by-zero / invalid-value RuntimeWarnings globally.
-warnings.filterwarnings("ignore", message="invalid value encountered in divide")
-np.seterr(invalid="ignore")
+# Masked data are NaN or zero, so these warnings are expected and not useful.
+np.seterr(divide="ignore", invalid="ignore")
+warnings.filterwarnings("ignore", message="Mean of empty slice")
+warnings.filterwarnings("ignore", message="Degrees of freedom <= 0 for slice")
+warnings.filterwarnings("ignore", message="Covariance of the parameters could not be estimated")
 
 current = os.path.dirname(os.path.realpath(__file__))
-parent_directory = os.path.dirname(current)
-sys.path.append(parent_directory)
+sys.path.append(os.path.dirname(current))
 from tools.read_runlist import read_runlist as ext_read_runlist
 
-warnings.filterwarnings("ignore", message="invalid value encountered in true_divide")
-warnings.filterwarnings("ignore", message="invalid value encountered in power")
-warnings.filterwarnings("ignore", message="invalid value encountered in double_scalars")
-warnings.filterwarnings("ignore", message="invalid value encountered in multiply")
-warnings.filterwarnings("ignore", message="Mean of empty slice.")
-warnings.filterwarnings("ignore", message="Mean of empty slice")
-warnings.filterwarnings("ignore", message="divide by zero encountered in true_divide")
-warnings.filterwarnings("ignore", message="divide by zero encountered in true_divide")
-warnings.filterwarnings("ignore", message="divide by zero encountered in divide")
-warnings.filterwarnings(
-    "ignore", message="Covariance of the parameters could not be estimated"
-)
-warnings.filterwarnings("ignore", message="Degrees of freedom <= 0 for slice.")
-os.environ["OMP_NUM_THREADS"] = "1"
+# Planck LFI 30 GHz map in uK, for the galactic signal seen by the far sidelobes.
+m_planck30ghz = 1e6 * hp.read_map("/mn/stornext/d16/cmbco/comap/data/aux_data/planck_maps/LFI_SkyMap_030-BPassCorrected-field-IQU_1024_R3.00_full.fits")
 
-m_planck30ghz = hp.read_map("/mn/stornext/d16/cmbco/comap/data/aux_data/planck_maps/LFI_SkyMap_030-BPassCorrected-field-IQU_1024_R3.00_full.fits")
+# Comoving distance per degree and per GHz at the CO(1-0) redshift z = 2.9 (h = 0.7), used for
+# the power spectrum tests, and the size of one 32.2 MHz frequency channel.
+DEG2MPC = 76.22 / 0.7
+GHZ2MPC = 699.62 / 0.7 * (1 + 2.9) ** 2 / 115
+DZ = 32.2e-3 * GHZ2MPC
+
 
 class spike_data:
-    def __init__(self):
-        self.spike_types = ["spike", "jump", "anomaly", "edge spike"]
-        pass
+    """One spike, jump or anomaly found in a timestream."""
 
 
 class spike_list:
+    """List of spikes, jumps and anomalies of a scan."""
+
     def __init__(self):
         self.spikes = []
-        self.spike_types = ["spike", "jump", "anomaly", "edge spike"]
 
     def add(self, spike):
         self.spikes.append(spike)
 
-    def addlist(self, sp_list):
-        for sp in sp_list:
-            self.add(sp)
-
     def sorted(self):
+        """Return three lists (spikes, jumps, anomalies), each sorted by decreasing amplitude."""
         lists = [[], [], []]
         for spike in self.spikes:
             lists[spike.type].append(spike)
         for typelist in lists:
-            typelist.sort(
-                key=lambda x: np.abs(x.amp), reverse=True
-            )  # hat tip: https://stackoverflow.com/a/403426/5238625
+            typelist.sort(key=lambda x: np.abs(x.amp), reverse=True)
         return lists
 
 
 def get_spike_list(sb_mean, sd, scan_id, mjd):
-    # cutoff = 0.0015 * 8.0
+    """Collect the spikes, jumps and anomalies stored in the spike data array `sd`."""
     my_spikes = spike_list()
     for spike_type in range(3):
         for spike in range(1000):
@@ -107,302 +95,204 @@ def get_spike_list(sb_mean, sd, scan_id, mjd):
 
 
 def get_sid(mjd):
+    """Sidereal time in degrees (up to a constant phase)."""
     return 360 * ((1.002737811 * mjd) % 1)
 
 
 def make_map(ra, dec, ra_bins, dec_bins, tod, mask):
-    n_freq, n_samp = tod.shape
+    """Bin a timestream (n_freq, n_samp) into a map. Frequencies with mask != 1 stay zero.
 
-    # print(ra_bins)
-    # print(dec_bins)
-    # print(ra.shape)
-    # print(dec.shape)
-    n_pix_ra = len(ra_bins) - 1
-    n_pix_dec = len(dec_bins) - 1
-    map = np.zeros((n_pix_ra, n_pix_dec, n_freq))
+    Returns the map and the number of hits, both (n_ra, n_dec, n_freq).
+    """
+    n_freq = tod.shape[0]
+    hits = np.histogram2d(ra, dec, bins=[ra_bins, dec_bins])[0]
+    seen = hits > 0
+    map = np.zeros((*hits.shape, n_freq))
     nhit = np.zeros_like(map)
     for i in range(n_freq):
         if mask[i] == 1.0:
-            nhit[:, :, i] = np.histogram2d(ra, dec, bins=[ra_bins, dec_bins])[0]
-            where = np.where(nhit[:, :, i] > 0)
-            map[:, :, i][where] = (
-                np.histogram2d(ra, dec, bins=[ra_bins, dec_bins], weights=tod[i, :])[0][
-                    where
-                ]
-                / nhit[:, :, i][where]
-            )
+            nhit[:, :, i] = hits
+            map[:, :, i][seen] = np.histogram2d(ra, dec, bins=[ra_bins, dec_bins], weights=tod[i])[0][seen] / hits[seen]
     return map, nhit
 
 
 def compute_power_spec3d(x, k_bin_edges, dx=1, dy=1, dz=1):
+    """Spherically averaged 3D power spectrum of the cube x, in bins of k (1/Mpc).
+
+    Returns the power spectrum, the bin centres and the number of modes per bin.
+    """
     n_x, n_y, n_z = x.shape
     Pk_3D = np.abs(fft.fftn(x)) ** 2 * dx * dy * dz / (n_x * n_y * n_z)
 
     kx = np.fft.fftfreq(n_x, dx) * 2 * np.pi
     ky = np.fft.fftfreq(n_y, dy) * 2 * np.pi
     kz = np.fft.fftfreq(n_z, dz) * 2 * np.pi
-
     kgrid = np.sqrt(sum(ki**2 for ki in np.meshgrid(kx, ky, kz, indexing="ij")))
 
-    Pk_nmodes = np.histogram(
-        kgrid[kgrid > 0], bins=k_bin_edges, weights=Pk_3D[kgrid > 0]
-    )[0]
-    nmodes = np.histogram(kgrid[kgrid > 0], bins=k_bin_edges)[0]
-
+    # Average the power over all modes in each k bin (the k = 0 mode is left out).
+    nonzero = kgrid > 0
+    Pk_nmodes = np.histogram(kgrid[nonzero], bins=k_bin_edges, weights=Pk_3D[nonzero])[0]
+    nmodes = np.histogram(kgrid[nonzero], bins=k_bin_edges)[0]
     k = (k_bin_edges[1:] + k_bin_edges[:-1]) / 2.0
     Pk = np.zeros_like(k)
-    Pk[np.where(nmodes > 0)] = (
-        Pk_nmodes[np.where(nmodes > 0)] / nmodes[np.where(nmodes > 0)]
-    )
+    has_modes = nmodes > 0
+    Pk[has_modes] = Pk_nmodes[has_modes] / nmodes[has_modes]
     return Pk, k, nmodes
 
 
 def compute_power_spec1d_2d(x, k_bin_edges, dx=1, dy=1, dz=1):
+    """Power spectra of the cube x along the frequency axis (1D) and the angular axes (2D).
+
+    Returns the 1D spectrum (without k = 0, averaged over pixels), the circularly averaged 2D
+    spectrum in bins of k (averaged over frequencies), the bin centres and the modes per bin.
+    """
     n_x, n_y, n_z = x.shape
     Pk_1D = np.abs(fft.rfft(x, axis=2)) ** 2 * dz / n_z
-    kz = np.fft.rfftfreq(n_z, dz) * 2 * np.pi
-
-    Pk_1D = Pk_1D.mean((0, 1))
-    Pk_1D = Pk_1D[1:]
+    Pk_1D = Pk_1D.mean((0, 1))[1:]
 
     Pk_2D = np.abs(fft.fftn(x, axes=(0, 1))) ** 2 * (dx * dy) / (n_x * n_y)
+    Pk_2D = Pk_2D.mean(2)
     kx = np.fft.fftfreq(n_x, dx) * 2 * np.pi
     ky = np.fft.fftfreq(n_y, dy) * 2 * np.pi
-
     kgrid = np.sqrt(sum(ki**2 for ki in np.meshgrid(kx, ky, indexing="ij")))
 
-    Pk_2D = Pk_2D.mean(2)
-
-    Pk_nmodes = np.histogram(
-        kgrid[kgrid > 0], bins=k_bin_edges, weights=Pk_2D[kgrid > 0]
-    )[0]
-    nmodes = np.histogram(kgrid[kgrid > 0], bins=k_bin_edges)[0]
-
+    nonzero = kgrid > 0
+    Pk_nmodes = np.histogram(kgrid[nonzero], bins=k_bin_edges, weights=Pk_2D[nonzero])[0]
+    nmodes = np.histogram(kgrid[nonzero], bins=k_bin_edges)[0]
     k = (k_bin_edges[1:] + k_bin_edges[:-1]) / 2.0
     Pk = np.zeros_like(k)
-    Pk[np.where(nmodes > 0)] = (
-        Pk_nmodes[np.where(nmodes > 0)] / nmodes[np.where(nmodes > 0)]
-    )
+    has_modes = nmodes > 0
+    Pk[has_modes] = Pk_nmodes[has_modes] / nmodes[has_modes]
     return Pk_1D, Pk, k, nmodes
 
 
-def get_sb_ps(
-    ra, dec, ra_bins, dec_bins, tod, mask, sigma, d_dec, n_k=10, is_slow=False
-):
-    if is_slow:
-        with h5py.File(
-            "/mn/stornext/d5/data/nilsoles/nils/dummy_pipeline/power_spectrum/transfer_functions/tf_all_ones.h5",
-            "r",
-        ) as f:
-            # with h5py.File("/mn/stornext/d5/data/nilsoles/nils/pipeline/power_spectrum/transfer_functions/tf_slow_scans.h5", "r") as f:
-            tf = f["/spherically_averaged/transfer_function"][2:]
-            k_tf = f["/spherically_averaged/k_bin_centers"][2:]
-    else:
-        with h5py.File(
-            "/mn/stornext/d5/data/nilsoles/nils/dummy_pipeline/power_spectrum/transfer_functions/tf_all_ones.h5",
-            "r",
-        ) as f:
-            # with h5py.File("/mn/stornext/d5/data/nilsoles/nils/pipeline/power_spectrum/transfer_functions/tf_fast_scans.h5", "r") as f:
-            tf = f["/spherically_averaged/transfer_function"][2:]
-            k_tf = f["/spherically_averaged/k_bin_centers"][2:]
-    tf_interp_log = CubicSpline(np.log10(k_tf), np.log10(tf))
+def signed_chi2(Pk, ps_mean, ps_std):
+    """Normalized chi2 of a power spectrum against noise simulations, with a sign.
 
-    def tf_interp(k_tf):
-        return 10 ** tf_interp_log(np.log10(k_tf))
+    (chi2 - n) / sqrt(2 n) is close to a standard normal value for pure noise. The sign is the
+    sign of sum(((Pk - mean) / std)^3), so it shows if Pk lies mostly above or below the noise.
+    """
+    n = len(Pk)
+    deviation = (Pk - ps_mean) / ps_std
+    return np.sign(np.sum(deviation**3)) * np.abs((np.sum(deviation**2) - n) / np.sqrt(2 * n))
 
+
+def get_sb_ps(ra, dec, ra_bins, dec_bins, tod, mask, sigma, d_dec, n_k=10):
+    """Power spectrum chi2 of one sideband of one scan, compared with white-noise simulations."""
     map, nhit = make_map(ra, dec, ra_bins, dec_bins, tod, mask)
-    h = 0.7
-    deg2Mpc = 76.22 / h
-    GHz2Mpc = 699.62 / h * (1 + 2.9) ** 2 / 115
-
-    d_th = d_dec * deg2Mpc
-
-    dz = 32.2e-3 * GHz2Mpc
-
+    d_th = d_dec * DEG2MPC
     k_bin_edges = np.logspace(-1.8, np.log10(0.5), n_k)
-    where = np.where(nhit > 0)
+    seen = nhit > 0
     rms = np.zeros_like(nhit)
-    rms[where] = (sigma[None, None, :] / np.sqrt(nhit))[where]
+    rms[seen] = (sigma[None, None, :] / np.sqrt(nhit))[seen]
     w = np.zeros_like(nhit)
-    w[where] = 1 / rms[where] ** 2
-    # w = w / np.
+    w[seen] = 1 / rms[seen] ** 2
 
-    Pk, k, nmodes = compute_power_spec3d(w * map, k_bin_edges, d_th, d_th, dz)
-    n_sim = 100
-    ps_arr = np.zeros((n_sim, n_k - 1))
-    for l in range(n_sim):
+    Pk = compute_power_spec3d(w * map, k_bin_edges, d_th, d_th, DZ)[0]
+    # Power spectra of 100 white-noise maps with the same rms.
+    ps_arr = np.zeros((100, n_k - 1))
+    for l in range(100):
         map_n = np.random.randn(*rms.shape) * rms
-        ps_arr[l] = compute_power_spec3d(w * map_n, k_bin_edges, d_th, d_th, dz)[0]
-
-    # transfer = 1.0 / np.exp((0.055/k) ** 2.5)  # 6.7e5 / np.exp((0.055/k) ** 2.5)#1.0 / np.exp((0.03/k) ** 2)   ######## Needs to be tested!
-    transfer = tf_interp(k)
-
-    ps_mean = np.mean(ps_arr, axis=0)
-    ps_std = np.std(ps_arr, axis=0) / transfer
-    Pk = Pk / transfer
-
-    n_chi2 = len(k)
-    chi = np.sum(((Pk - ps_mean) / ps_std) ** 3)
-    chi2 = np.sign(chi) * np.abs(
-        (np.sum(((Pk - ps_mean) / ps_std) ** 2) - n_chi2) / np.sqrt(2 * n_chi2)
-    )
-    return chi2, Pk, ps_mean, ps_std, transfer, map, rms
+        ps_arr[l] = compute_power_spec3d(w * map_n, k_bin_edges, d_th, d_th, DZ)[0]
+    return signed_chi2(Pk, np.mean(ps_arr, axis=0), np.std(ps_arr, axis=0))
 
 
-# From Tony Li
 def read_runlist(params):
+    """Read the runlist on rank 0 and share it with all ranks.
+
+    Returns:
+        dict: for each field name, [list of obsids, dict of obsid -> list of scanids, number of
+            scans]. Obsids are strings, scanids 8-digit strings.
+    """
     fields = {}
     if rank == 0:
         scans = {}
-        unique_fields = []
-        runlist = ext_read_runlist(params, ignore_existing=False)
-        for scan in runlist:
+        for scan in ext_read_runlist(params, ignore_existing=False):
             field = scan[4]
-            if not field in unique_fields:
-                unique_fields.append(field)
-        for field in unique_fields:
-            fields[field] = []
-            obsids_in_this_field = []
-            n_scans_in_this_field = 0
-            for scan in runlist:
-                if scan[4] == field:
-                    obsid = str(scan[0] // 100)
-                    if not obsid in scans:
-                        obsids_in_this_field.append(obsid)
-                        scans[obsid] = []
-                    scans[obsid].append(f"{scan[0]:08d}")
-                    n_scans_in_this_field += 1
-            fields[field] = [obsids_in_this_field, scans, n_scans_in_this_field]
-    fields = comm.bcast(fields, root=0)
-    return fields
+            obsid = str(scan[0] // 100)
+            if field not in fields:
+                fields[field] = [[], scans, 0]
+            if obsid not in scans:
+                fields[field][0].append(obsid)
+                scans[obsid] = []
+            scans[obsid].append(f"{scan[0]:08d}")
+            fields[field][2] += 1
+    return comm.bcast(fields, root=0)
 
 
-def insert_data_in_array(data, indata, stats_string, obsid=False):
-    try:
-        index = stats_list.index(stats_string)
-        if obsid:
-            data[:, :, :, index] = indata
-        else:
-            data[:, :, index] = indata
-    except ValueError:
-        print('Did not find statistic "' + stats_string + '" in stats list.')
+def insert_data_in_array(data, values, name: str):
+    """Store a statistic in its column (last axis) of data, if the statistic is in stats_list.
+
+    Works for the data of one scan (n_feeds, n_sidebands, n_stats) and of an obsid
+    (n_scans, n_feeds, n_sidebands, n_stats). Statistics not in stats_list are skipped.
+    """
+    if name in stats_list:
+        data[..., stats_list.index(name)] = values
 
 
 def get_farsidelobe_altaz(ra, dec, altaz, sidelobe_angle=65):
-    """Return the AltAz coordinates of the four 65 degree
-    far-sidelobes of the COMAP Pathfinder/wide telescopes
+    """Return the horizontal (AltAz) coordinates of the four far sidelobes of the COMAP telescope.
+
+    The far sidelobes lie `sidelobe_angle` degrees from the main beam, at the azimuths
+    0, 180, 90 and 270 degrees around it.
 
     Args:
-        time (astropy.Time): Time of a given scan in astropy.Time
-        ra (float): Mean scan RA coordinate
-        dec (float): Mean scan Dec coordinate
-        altaz (AltAz): Astropy AltAz frame for local horizontal telescope coordinate system
-        sidelobe_angle(float): Far sidelobe angle of COMAP telescope (default 65 degrees)
+        ra, dec: mean pointing of each feed (deg).
+        altaz (AltAz): horizontal frame of the scan (location and time).
+        sidelobe_angle: angle between the main beam and the far sidelobes (deg).
 
     Returns:
-        dict: Dictionary of SkyCoords of each of the four far-sidelobes
-        of the COMAP Pathfinder/wide telescope
+        list: four SkyCoord in the AltAz frame, one per sidelobe, each with one entry per feed.
     """
+    pointing = SkyCoord(ra=ra, dec=dec, frame="icrs", unit=(u.deg, u.deg)).transform_to(altaz)
+    # Rotation that turns the zenith into the pointing direction of each feed.
+    rotation = utils.rotmatrix(pointing.az.radian, raxis="z") @ utils.rotmatrix(np.pi / 2 - pointing.alt.radian, raxis="y")
+    sidelobes = []
+    for azimuth in [0, 180, 90, 270]:
+        # Sidelobe direction for a beam pointing at the zenith, as a unit vector.
+        vector = utils.ang2rect((np.array([azimuth, 90 - sidelobe_angle]) * u.deg).to(u.rad).value)
+        az, alt = np.rad2deg(utils.rect2ang(np.einsum("kij,j->ki", rotation, vector).T))
+        sidelobes.append(SkyCoord(az=az * u.deg, alt=alt * u.deg, frame=pointing.frame))
+    return sidelobes
 
-    mean_pointing = SkyCoord(ra=ra, dec=dec, frame="icrs", unit=(u.deg, u.deg))
-
-    comap_fields_altaz = mean_pointing.transform_to(altaz)
-
-    sidelobe1 = np.array([0, 90 - sidelobe_angle]) * u.deg
-    sidelobe2 = np.array([180, 90 - sidelobe_angle]) * u.deg
-    sidelobe3 = np.array([90, 90 - sidelobe_angle]) * u.deg
-    sidelobe4 = np.array([270, 90 - sidelobe_angle]) * u.deg
-
-    vector_sidelobe1 = utils.ang2rect((sidelobe1.to(u.rad)).value)
-    vector_sidelobe2 = utils.ang2rect((sidelobe2.to(u.rad)).value)
-    vector_sidelobe3 = utils.ang2rect((sidelobe3.to(u.rad)).value)
-    vector_sidelobe4 = utils.ang2rect((sidelobe4.to(u.rad)).value)
-
-    sidelobes = [vector_sidelobe1, vector_sidelobe2, vector_sidelobe3, vector_sidelobe4]
-
-    new_sidelobes = []
-
-    rotation_y = utils.rotmatrix(np.pi / 2 - comap_fields_altaz.alt.radian, raxis="y")
-
-    rotation_z = utils.rotmatrix(comap_fields_altaz.az.radian, raxis="z")
-
-    rotation = rotation_z @ rotation_y
-
-    for sidelobe in sidelobes:
-
-        new_sidelobe = np.einsum("kij,j->ki", rotation, sidelobe).T
-        new_sidelobe_ang = np.rad2deg(utils.rect2ang(new_sidelobe))
-        new_coords = SkyCoord(
-            az=new_sidelobe_ang[0, :] * u.deg,
-            alt=new_sidelobe_ang[1, :] * u.deg,
-            frame=comap_fields_altaz.frame,
-        )
-        new_sidelobes.append(new_coords)
-
-    return new_sidelobes
 
 def read_off_galactic_emission(gal_coords):
-    """
-    Read in Planck 30 GHz map and return the emission at the given galactic coordinates
+    """Planck 30 GHz signal (uK) seen by a far sidelobe at the given galactic coordinates.
 
-    Args:
-        gal_coords (SkyCoord): Galactic coordinates of the telescope pointing
+    The map value is scaled by the far-sidelobe efficiency of 0.4 %.
+    """
+    return 0.004 * hp.get_interp_val(m_planck30ghz, gal_coords.l.degree, gal_coords.b.degree, lonlat=True)
+
+
+def get_scan_stats(filepath: str, fieldname: str, map_grid: np.ndarray):
+    """Compute all statistics of one scan from its level2 file.
 
     Returns:
-        float: Sidelobe signal at the given galactic coordinates
+        data: (20 feeds, 4 sidebands, n_stats), the statistics in the order of stats_list.
+        [map_list, indices]: per feed and sideband the binned [map, rms] (None if not accepted),
+            and the map-grid indices covered by each feed. Used for the power spectrum tests.
     """
-    
-    sidelobe_efficiency = 0.004
-    
-
-    sidelobe_signal = hp.get_interp_val(1e6 * m_planck30ghz, gal_coords.l.degree, gal_coords.b.degree, lonlat=True)
-    sidelobe_signal *= sidelobe_efficiency
-    
-    return sidelobe_signal
-
-    
-
-
-def get_scan_stats(filepath, map_grid=None):
-    n_stats = len(stats_list)
-    try:
-        with h5py.File(filepath, mode="r") as my_file:
-            freq_decimation_factor = my_file["decimation_nu"][()]
-    except:
-        print(f"CANNOT OPEN CORRUPT OR NON-EXISTING FILE: {filepath}")
+    # Read the level2 file. Arrays ending in "_ind" only contain the feeds in the file.
     with h5py.File(filepath, mode="r") as my_file:
         tod_ind = np.array(my_file["tod"][:])
         tod_ind[~np.isfinite(tod_ind)] = 0
-        # print(np.sum(np.isfinite(tod_ind)), np.size(tod_ind), tod_ind.shape)
         n_det_ind, n_sb, n_freq, n_samp = tod_ind.shape
-        freq_decimation_factor = my_file["decimation_nu"][()]
-        try:
-            freq_bin_sizes_lowres_MHz = (
-                my_file["freq_bin_centers_lowres"][0, 1]
-                - my_file["freq_bin_centers_lowres"][0, 0]
-            ) * 1000
-        except:
+        if "freq_bin_centers_lowres" in my_file:
+            freq_bin_sizes_lowres_MHz = (my_file["freq_bin_centers_lowres"][0, 1] - my_file["freq_bin_centers_lowres"][0, 0]) * 1000
+        else:
             freq_bin_sizes_lowres_MHz = 31.25
         sb_mean_ind = np.array(my_file["sb_mean"][:])
         point_tel_ind = np.array(my_file["point_tel"][:])
         point_radec_ind = np.array(my_file["point_cel"][:])
-        # mask_ind = my_file['freqmask'][:]
-        # mask_full_ind = my_file['freqmask_full'][:]
-        try:
+        if "mask_temporal" in my_file:
             temporal_mask_ind = my_file["mask_temporal"][()]
-        except:
+        else:
             temporal_mask_ind = np.ones((n_det_ind, n_samp), dtype=bool)
         mask_ind = my_file["freqmask"][:]
         mask_full_ind = my_file["freqmask_full"][:]
         reason_ind = my_file["freqmask_reason"][:]
         sigma0_ind = my_file["sigma0"][()]
-        # n_nan_ind = my_file['n_nan'][()]
-        # n_nan_ind = my_file['n_nans'][()]
-
-        # pixels = np.array(my_file['pixels'][:]) - 1
-        pixels = np.array(my_file["feeds"][:]) - 1
-        # pix2ind = my_file['pix2ind'][:]
-        pix2ind = my_file["pix2ind_fortran"][:]
+        pixels = np.array(my_file["feeds"][:]) - 1  # feed number -> feed index
         scanid = my_file["scanid"][()]
         feat = my_file["feature"][()]
 
@@ -414,43 +304,28 @@ def get_scan_stats(filepath, map_grid=None):
         winddir = np.mean(my_file["hk_winddir"][()])
         windspeed = np.mean(my_file["hk_windspeed"][()])
 
-        try:
+        if "el_az_amp" in my_file:
             point_amp_ind = my_file["el_az_amp"][:, :, :, :2]
-            # point_amp_ind = np.nanmean(my_file['el_az_stats'][()], axis=3) #### mean over chunk axis
-            # 3, 19, 4, 1024 => 19, 4, 1024, 2
-        except:
+        else:
             point_amp_ind = np.zeros((n_det_ind, n_sb, 1024, 2))
-        # try:
-        #     sd_ind = np.array(my_file['spike_data'])
-        #     if (sd_ind.shape[0] == 0):
-        #         sd_ind = np.zeros((3, n_det_ind, n_sb, 4, 1000))
-        # except:
+        # Spike data are not stored in the level2 files, so no spikes, jumps or anomalies are found.
         sd_ind = np.zeros((3, n_det_ind, n_sb, 4, 1000))
-        # use_freq_filter = my_file['use_freq_filter'][()]
-        # if not use_freq_filter:
-        # tod_poly_ind = my_file['tod_poly'][()]
-        # try:
         if "poly_coeff" in my_file:
             tod_poly_ind = np.transpose(my_file["poly_coeff"][()], (1, 2, 0, 3))
         else:
             tod_poly_ind = np.zeros((n_det_ind, n_sb, 2, n_samp))
-        # except KeyError:
-        #     tod_poly_ind = np.zeros((n_det_ind, n_sb, 2, n_samp))
-        # try:
         chi2_ind = np.array(my_file["chi2"])
-        # except KeyError:
-        #     chi2_ind = np.zeros_like(tod_ind[:,:,:,0])
-        try:
+        if "acceptrate" in my_file:
             acc_ind = np.array(my_file["acceptrate"])
-        except KeyError:
+        else:
             acc_ind = np.zeros_like(tod_ind[:, :, 0, 0])
             print("Found no acceptrate")
 
-        freqmask_reason = my_file["freqmask_reason"][()]
+        # Acceptance rate that only counts the frequency masks from the data-quality tests,
+        # not the fixed masks listed here.
         freqmask_reason_string = my_file["freqmask_reason_string"][()]
         specific_freqmask = np.ones_like(mask_full_ind)
         for k in range(len(freqmask_reason_string)):
-            _freqmask = (freqmask_reason == 2**k) == 0
             if freqmask_reason_string[k] not in [
                 "Aliasing suppression (AB_mask)",
                 "Aliasing suppression (leak_mask)",
@@ -461,36 +336,18 @@ def get_scan_stats(filepath, map_grid=None):
                 "NaN or inf in TOD",
                 "Marked channels",
             ]:
-                specific_freqmask *= _freqmask
+                specific_freqmask *= (reason_ind == 2**k) == 0
         acc_ind_specific = np.mean(specific_freqmask, axis=-1)
 
-        try:
-            time = np.array(my_file["tod_time"])
-        except:
-            time = np.array(my_file["time"])
-        mjd = time
+        mjd = np.array(my_file["tod_time"] if "tod_time" in my_file else my_file["time"])
 
+        # The first 4 PCA components and their amplitudes (zero if fewer components were removed).
         ampl_ind = np.zeros((4, *mask_full_ind.shape))
-        pca = np.zeros((4, time.shape[-1]))
-        # try:
+        pca = np.zeros((4, len(mjd)))
         if "pca_comp" in my_file:
-            # eigv = np.array(my_file['pca_eigv'])
-            if np.array(my_file["pca_comp"]).shape[0] >= 4:
-                ampl_ind[:] = np.array(my_file["pca_ampl"])[:4]
-                pca[:] = np.array(my_file["pca_comp"])[:4]
-            else:
-                ampl_ind[: np.array(my_file["pca_comp"]).shape[0]] = np.array(
-                    my_file["pca_ampl"]
-                )[: np.array(my_file["pca_comp"]).shape[0]]
-                pca[: np.array(my_file["pca_comp"]).shape[0]] = np.array(
-                    my_file["pca_comp"]
-                )[:]
-        # except KeyError:
-        else:
-            pca = np.zeros((4, 10000))
-            # eigv = np.zeros(0)
-            # print('Found no pca comps', scanid)
-
+            n_comp = min(4, my_file["pca_comp"].shape[0])
+            ampl_ind[:n_comp] = my_file["pca_ampl"][:n_comp]
+            pca[:n_comp] = my_file["pca_comp"][:n_comp]
         if "pca_feed_ampl" in my_file:
             pcaf_ampl_ind = my_file["pca_feed_ampl"][:4]
         else:
@@ -498,45 +355,27 @@ def get_scan_stats(filepath, map_grid=None):
 
         npca_ind = np.zeros((n_det_ind, n_sb))
         npcaf_ind = np.zeros((n_det_ind, n_sb))
-        for feed in range(n_det_ind):
-            try:
-                npca_ind[feed, :] = my_file["n_pca_comp"][()]
-                npcaf_ind[feed, :] = my_file["n_pca_feed_comp"][feed]
-            except:
-                pass
+        if "n_pca_comp" in my_file:
+            npca_ind[:] = my_file["n_pca_comp"][()]
+            if "n_pca_feed_comp" in my_file:
+                for feed in range(n_det_ind):
+                    npcaf_ind[feed, :] = my_file["n_pca_feed_comp"][feed]
 
-        try:
+        if "Tsys_lowres" in my_file:
             tsys_ind = np.array(my_file["Tsys_lowres"])
-        except KeyError:
+        else:
             tsys_ind = np.zeros_like(tod_ind[:, :, :, 0]) + 40
-            # print("Found no tsys")
-    # except KeyboardInterrupt:
-    #     sys.exit()
-    # except:
-    #     print('Could not load file', filepath, 'returning nans')
-    #     data = np.zeros((20, 4, n_stats), dtype=np.float32)
-    #     data[:] = np.nan
-    #     indices = np.zeros((20, 2, 2)).astype(int)
-    #     map_list = [[None for _ in range(4)] for _ in range(20)]
-
-    #     return data, [map_list, indices]
-
-    t0 = time[0]
-    time = (time - time[0]) * (24 * 60)  # minutes
 
     obsid = int(str(scanid)[:-2])
-
     n_freq_hr = len(mask_full_ind[0, 0])
     n_det = 20
+    data = np.zeros((n_det, n_sb, len(stats_list)), dtype=np.float32)
 
-    data = np.zeros((n_det, n_sb, n_stats), dtype=np.float32)
-
-    ## transform to full arrays with all pixels
+    # Arrays for all 20 feeds; feeds missing in the file stay zero.
     tod = np.zeros((n_det, n_sb, n_freq, n_samp))
     temporal_mask = np.zeros((n_det, n_samp), dtype=bool)
     mask = np.zeros((n_det, n_sb, n_freq))
     mask_full = np.zeros((n_det, n_sb, n_freq_hr))
-    # n_nan = np.zeros((n_det, n_sb, n_freq_hr))
     acc = np.zeros((n_det, n_sb))
     acc_specific = np.zeros((n_det, n_sb))
     npca = np.zeros((n_det, n_sb))
@@ -547,7 +386,6 @@ def get_scan_stats(filepath, map_grid=None):
     chi2 = np.zeros((n_det, n_sb, n_freq))
     sd = np.zeros((3, n_det, n_sb, 4, 1000))
     sb_mean = np.zeros((n_det, n_sb, n_samp))
-    reason = np.zeros((n_det, n_sb, n_freq_hr))
     sigma0 = np.zeros((n_det, n_sb, n_freq))
     point_amp = np.zeros((n_det, n_sb, n_freq_hr, 2))
     tod_poly = np.zeros((n_det, n_sb, 2, n_samp))
@@ -558,8 +396,6 @@ def get_scan_stats(filepath, map_grid=None):
     temporal_mask[pixels] = temporal_mask_ind
     mask[pixels] = mask_ind
     mask_full[pixels] = mask_full_ind
-    # n_nan[pixels] = n_nan_ind
-    reason[pixels] = reason_ind
     acc[pixels] = acc_ind
     acc_specific[pixels] = acc_ind_specific
     ampl[:, pixels, :, :] = ampl_ind
@@ -576,130 +412,66 @@ def get_scan_stats(filepath, map_grid=None):
     point_tel[pixels, :, :2] = point_tel_ind
     point_radec[pixels, :, :2] = point_radec_ind
 
-    az_amp = point_amp[:, :, :, 1]
-    el_amp = point_amp[:, :, :, 0]
-
-    mask_sum = np.nansum(
-        mask_full.reshape((n_det, n_sb, n_freq, freq_decimation_factor)), axis=3
-    )
-    az_amp = az_amp * mask_full
-    el_amp = el_amp * mask_full
-
-    az_amp_lowres = (
-        np.nansum(az_amp.reshape((n_det, n_sb, n_freq, freq_decimation_factor)), axis=3)
-        / mask_sum
-    )
-
-    el_amp_lowres = (
-        np.nansum(el_amp.reshape((n_det, n_sb, n_freq, freq_decimation_factor)), axis=3)
-        / mask_sum
-    )
-
+    # Pointing-template amplitudes (el, az), averaged over the unmasked frequencies.
+    az_amp = point_amp[:, :, :, 1] * mask_full
+    el_amp = point_amp[:, :, :, 0] * mask_full
     mask_sb_sum = np.nansum(mask_full, axis=2)
-    where = mask_sb_sum > 0
+    unmasked = mask_sb_sum > 0
     az_amp_sb = np.zeros_like(mask_sb_sum)
     el_amp_sb = np.zeros_like(mask_sb_sum)
-    az_amp_sb[where] = np.nansum(az_amp, axis=2)[where] / mask_sb_sum[where]
-    el_amp_sb[where] = np.nansum(el_amp, axis=2)[where] / mask_sb_sum[where]
+    az_amp_sb[unmasked] = np.nansum(az_amp, axis=2)[unmasked] / mask_sb_sum[unmasked]
+    el_amp_sb[unmasked] = np.nansum(el_amp, axis=2)[unmasked] / mask_sb_sum[unmasked]
 
-    my_spikes = get_spike_list(sb_mean, sd, str(scanid), mjd)
-    sortedlists = my_spikes.sorted()
-    n_spikes = len(sortedlists[0])
-    n_jumps = len(sortedlists[1])
-    n_anom = len(sortedlists[2])
+    # Number of spikes, jumps and anomalies per feed and sideband above 5 sigma (sigma = 0.0015).
+    spikes, jumps, anomalies = get_spike_list(sb_mean, sd, str(scanid), mjd).sorted()
+    n_spikes_sb = (np.array([s.sbs for s in spikes]) > 0.0015 * 5).sum(0)
+    n_jumps_sb = (np.array([s.sbs for s in jumps]) > 0.0015 * 5).sum(0)
+    n_anom_sb = (np.array([s.sbs for s in anomalies]) > 0.0015 * 5).sum(0)
 
-    # cutoff = 0.0015 * 8.0
-    n_sigma_spikes = 5  # Get from param file   ########################
-    n_spikes_sb = (
-        np.array([s.sbs for s in sortedlists[0]]) > 0.0015 * n_sigma_spikes
-    ).sum(0)
-    n_jumps_sb = (
-        np.array([s.sbs for s in sortedlists[1]]) > 0.0015 * n_sigma_spikes
-    ).sum(0)
-    n_anom_sb = (
-        np.array([s.sbs for s in sortedlists[2]]) > 0.0015 * n_sigma_spikes
-    ).sum(0)
+    tsys_sb = np.nansum((tsys * mask), axis=2) / np.nansum(mask, axis=2)
 
-    mask_sb_sum_lowres = np.nansum(mask, axis=2)
-    tsys_sb = np.nansum((tsys * mask), axis=2) / mask_sb_sum_lowres
-
-    dt = (time[1] - time[0]) * 60  # seconds
+    # PCA amplitudes relative to the white noise level (radiometer equation), in percent.
+    dt = (mjd[1] - mjd[0]) * (24 * 60) * 60  # sample time in seconds
     radiometer = 1 / np.sqrt(freq_bin_sizes_lowres_MHz * 10**6 * dt)
     ampl = np.nanmean(np.abs(ampl), axis=3)
     ampl = 100 * np.sqrt(ampl**2 * pca.std(1)[:, None, None] ** 2 / radiometer**2)
-    # ampl[np.where(ampl == 0)] = np.nan
     pcaf_ampl = np.nanmean(np.abs(pcaf_ampl), axis=3)
-    pcaf_ampl = 100 * np.sqrt(
-        pcaf_ampl**2 * pca.std(1)[:, None, None] ** 2 / radiometer**2
-    )
+    pcaf_ampl = 100 * np.sqrt(pcaf_ampl**2 * pca.std(1)[:, None, None] ** 2 / radiometer**2)
 
-    # Here comes the different diagnostic data that is calculated
-    # Obsid
+    # Store the statistics.
     insert_data_in_array(data, obsid, "obsid")
-
-    # Scanid
     insert_data_in_array(data, scanid, "scanid")
-
-    # MJD
     scan_mjd = 0.5 * (mjd[0] + mjd[-1])
     insert_data_in_array(data, scan_mjd, "mjd")
-
-    # night
+    # Hours from 2 AM local time (UTC - 7).
     hours = (scan_mjd * 24 - 7) % 24
-    close_to_night = np.minimum(np.abs(2.0 - hours), np.abs(26.0 - hours))
-    insert_data_in_array(data, close_to_night, "night")
-
-    # sidereal time in degrees (up to a phase)
+    insert_data_in_array(data, np.minimum(np.abs(2.0 - hours), np.abs(26.0 - hours)), "night")
     insert_data_in_array(data, get_sid(scan_mjd), "sidereal")
-
-    # By default, no errors.
     insert_data_in_array(data, 0, "acceptmod_error")
 
-    # Mean az/el per feed
-    mean_el = np.zeros((n_det, n_sb))
-    mean_az = np.zeros((n_det, n_sb))
+    # Mean azimuth (as a mean direction, so 359 and 1 deg average to 0) and elevation per feed.
+    az_rad = np.radians(point_tel[:, :, 0])
+    mean_az = np.degrees(np.arctan2(np.mean(np.sin(az_rad), axis=1), np.mean(np.cos(az_rad), axis=1)))
+    mean_az = (mean_az + 360) % 360
+    mean_el = np.mean(point_tel[:, :, 1], axis=1)
+    insert_data_in_array(data, mean_az[:, None], "az")
+    insert_data_in_array(data, mean_el[:, None], "el")
 
-    # mean_az[:, :] = np.mean(point_tel[:, :, 0], axis=1)[:, None]
-    mean_az[:, :] = (
-        np.arctan2(
-            np.mean(np.sin(point_tel[:, :, 0] * np.pi / 180), axis=1),
-            np.mean(np.cos(point_tel[:, :, 0] * np.pi / 180), axis=1),
-        )[:, None]
-        * 180
-        / np.pi
-    )
-    mean_az[:, :] = (mean_az[:, :] + 360) % 360
-    mean_el[:, :] = np.mean(point_tel[:, :, 1], axis=1)[:, None]
-
-    insert_data_in_array(data, mean_az, "az")
-    insert_data_in_array(data, mean_el, "el")
-
-    # chi2
-    chi2_sb = np.zeros((*chi2.shape[:2],))
-    for ifeed in range(chi2.shape[0]):
-        for isb in range(chi2.shape[1]):
-            chi2_sb[ifeed, isb] = np.nansum(chi2[ifeed, isb, mask[ifeed, isb] != 0])
+    # Sum of the l2gen chi2 over the unmasked frequencies, divided by sqrt(number of frequencies).
     n_freq_sb = np.nansum(mask, axis=2)
-    wh = np.where(n_freq_sb != 0.0)
-    chi2_sb[wh] = chi2_sb[wh] / np.sqrt(n_freq_sb[wh])
-    wh = np.where(n_freq_sb == 0.0)
-    chi2_sb[wh] = np.nan
+    chi2_sb = np.nansum(np.where(mask != 0, chi2, 0), axis=2) / np.sqrt(n_freq_sb)
+    chi2_sb[n_freq_sb == 0] = np.nan
     insert_data_in_array(data, chi2_sb, "chi2")
 
-    # acceptrate
     insert_data_in_array(data, acc, "acceptrate")
-
-    # acceptrate specific
     insert_data_in_array(data, acc_specific, "acceptrate_specific")
 
-    # azimuth binning
-    nbins = 15  ##### azimuth bins
-    full_az_chi2 = np.zeros((n_det, n_sb))
-    max_az_chi2 = np.zeros((n_det, n_sb))
-    med_az_chi2 = np.zeros((n_det, n_sb))
-    full_az_chi2[:] = np.nan
-    max_az_chi2[:] = np.nan
-    med_az_chi2[:] = np.nan
+    # Azimuth chi2: per frequency, bin the normalized TOD in 15 azimuth bins and compare the bin
+    # means with pure noise, as (chi2 - n) / sqrt(2 n). Then combine the frequencies.
+    nbins = 15
+    full_az_chi2 = np.full((n_det, n_sb), np.nan)
+    max_az_chi2 = np.full((n_det, n_sb), np.nan)
+    med_az_chi2 = np.full((n_det, n_sb), np.nan)
     az = point_tel[:, :, 0]
     for i in range(n_det):
         for j in range(n_sb):
@@ -709,26 +481,10 @@ def get_scan_stats(filepath, map_grid=None):
                     if mask[i, j, k]:
                         _az = az[i, temporal_mask[i]]
                         _tod = tod[i, j, k, temporal_mask[i]]
-                        histsum, bins = np.histogram(
-                            _az, bins=nbins, weights=(_tod / sigma0[i, j, k])
-                        )
+                        histsum = np.histogram(_az, bins=nbins, weights=(_tod / sigma0[i, j, k]))[0]
                         nhit = np.histogram(_az, bins=nbins)[0]
                         normhist = histsum / nhit * np.sqrt(nhit)
-
-                        # if i == 15 and j == 3 and k == 24:
-                        #     print(scanid)
-                        #     plt.errorbar(bins[1:], normhist, yerr=1/np.sqrt(nhit), fmt='-o')
-                        #     plt.show()
-                        freq_chi2[k] = (np.sum(normhist**2) - nbins) / np.sqrt(
-                            2 * nbins
-                        )
-                        # if freq_chi2[k] > 4.0:
-                        #     file = open('diag_az_bins.txt', 'a')
-                        #     print(scanid, i+1, j+1, k+1, freq_chi2[k], scan_mjd, mean_az, mean_el,
-                        #           chi2[i,j,k], chi2_sb[i,j], tsys[i,j,k], feat, az_amp_lowres[i,j,k],
-                        #           az_amp_sb[i,j], np.argmax(normhist ** 2),
-                        #           file=file)
-                        #     file.close()
+                        freq_chi2[k] = (np.sum(normhist**2) - nbins) / np.sqrt(2 * nbins)
                 full_az_chi2[i, j] = np.sum(freq_chi2) / np.sqrt(np.sum(mask[i, j]))
                 max_az_chi2[i, j] = np.max(freq_chi2)
                 med_az_chi2[i, j] = np.median(freq_chi2)
@@ -736,31 +492,13 @@ def get_scan_stats(filepath, map_grid=None):
     insert_data_in_array(data, max_az_chi2, "max_az_chi2")
     insert_data_in_array(data, med_az_chi2, "med_az_chi2")
 
-    # featurebit
     insert_data_in_array(data, feat, "fbit")
-
-    # az-amplitude
     insert_data_in_array(data, az_amp_sb, "az_amp")
-
-    # el-amplitude
     insert_data_in_array(data, el_amp_sb, "el_amp")
-
-    # number of spikes, jumps, and anomalies
     insert_data_in_array(data, n_spikes_sb, "n_spikes")
     insert_data_in_array(data, n_jumps_sb, "n_jumps")
     insert_data_in_array(data, n_anom_sb, "n_anomalies")
-
-    # number of nans
-    where = mask_sb_sum > 0
-    # n_nan_sb = np.zeros_like(mask_sb_sum)
-    # n_nan_sb[where] = (n_nan * mask_full).sum(2)[where] / mask_sb_sum[where]
-
-    # insert_data_in_array(data, n_nan_sb, 'n_nan')
-
-    # tsys averaged over sb
     insert_data_in_array(data, tsys_sb, "tsys")
-
-    # pca modes
     insert_data_in_array(data, npca, "npca")
     insert_data_in_array(data, npcaf, "npcaf")
     insert_data_in_array(data, ampl[0], "pca1")
@@ -770,216 +508,122 @@ def get_scan_stats(filepath, map_grid=None):
     insert_data_in_array(data, pcaf_ampl[0], "pcf1")
     insert_data_in_array(data, pcaf_ampl[1], "pcf2")
     insert_data_in_array(data, np.sum(ampl + pcaf_ampl, axis=0), "pcsm")
+    insert_data_in_array(data, obslog_blacklist[obsid], "blacklisted")
 
-    # Observerlog blacklisting
-    obslog_blacklist = np.load(observerlog_blacklist_filepath)
-    blacklisted = obslog_blacklist[obsid]
-    insert_data_in_array(data, blacklisted, "blacklisted")
-
-    # weather statistic
+    # Weather forecast value: the worse of the 10-minute chunks at the start and end of the scan.
     try:
-        weather = np.loadtxt(weather_filepath)
-        weather = weather[np.where(np.isclose(obsid, weather))[0]]
+        weather = weather_list[np.where(np.isclose(obsid, weather_list))[0]]
         ten_min_in_mjd = 1 / 24.0 / 6.0
-
-        i_start = int((mjd[0] - weather[0, 3]) // ten_min_in_mjd)
-        i_end = int((mjd[-1] - weather[0, 3]) // ten_min_in_mjd)
-
-        n_chunks = len(weather[:, 2])
-        i_start = min(i_start, n_chunks - 1)
-        i_end = min(i_end, n_chunks - 1)
-
+        n_chunks = len(weather)
+        i_start = min(int((mjd[0] - weather[0, 3]) // ten_min_in_mjd), n_chunks - 1)
+        i_end = min(int((mjd[-1] - weather[0, 3]) // ten_min_in_mjd), n_chunks - 1)
         forecast = max(weather[i_start, 2], weather[i_end, 2])
-    except IndexError:
-        # no weather data for this obsid
-        # print('no weather data for obsid:', obsid)
+    except IndexError:  # no weather data for this obsid
         forecast = np.nan
-        # insert_data_in_array(data, 1, 'acceptmod_error')
     insert_data_in_array(data, forecast, "weather")
 
-    # add kurtosis etc of data histogram
+    # Kurtosis and skewness of the normalized TOD values.
     kurtosis = np.zeros((n_det, n_sb))
     skewness = np.zeros((n_det, n_sb))
-
     for i in range(n_det):
         for j in range(n_sb):
             if acc[i, j]:
-                where = np.where(mask[i, j] > 0.0)
-
-                normtod = (tod[i, j] / sigma0[i, j, :, None])[where].flatten()
+                normtod = (tod[i, j] / sigma0[i, j, :, None])[mask[i, j] > 0.0].flatten()
                 normtod = normtod[normtod != 0]
                 kurtosis[i, j] = stats.kurtosis(normtod)
                 skewness[i, j] = stats.skew(normtod)
-
     insert_data_in_array(data, kurtosis, "kurtosis")
     insert_data_in_array(data, skewness, "skewness")
 
-    # ps_chi2
+    # Power spectrum chi2 per feed and sideband (ps_chi2), on a 16 x 16 pixel grid of 8 arcmin
+    # pixels around the pointing of feed 1. Also bin each feed and sideband on its part of the
+    # field map grid, for the power spectrum tests per obsid in get_power_spectra.
     ra = point_radec[:, :, 0]
     dec = point_radec[:, :, 1]
-
-    centre = [
-        (np.max(ra[0]) + np.min(ra[0])) / 2,
-        (np.max(dec[0]) + np.min(dec[0])) / 2,
-    ]
-
+    centre = [(np.max(ra[0]) + np.min(ra[0])) / 2, (np.max(dec[0]) + np.min(dec[0])) / 2]
     d_dec = 8.0 / 60
-    d_ra = d_dec / np.cos(centre[1] / 180 * np.pi)  # arcmin
-
+    d_ra = d_dec / np.cos(centre[1] / 180 * np.pi)
     n_pix = 16
+    ra_bins2 = np.linspace(centre[0] - d_ra * n_pix / 2, centre[0] + d_ra * n_pix / 2, n_pix + 1)
+    dec_bins2 = np.linspace(centre[1] - d_dec * n_pix / 2, centre[1] + d_dec * n_pix / 2, n_pix + 1)
 
-    ra_bins2 = np.linspace(
-        centre[0] - d_ra * n_pix / 2, centre[0] + d_ra * n_pix / 2, n_pix + 1
-    )
-    dec_bins2 = np.linspace(
-        centre[1] - d_dec * n_pix / 2, centre[1] + d_dec * n_pix / 2, n_pix + 1
-    )
-
-    if feat == 128:
+    if feat == 128:  # the field map grid is relative to the scan centre for this scan type
         field_centre = [np.mean(ra[0]), np.mean(dec[0])]
         ra_grid = map_grid[0] / np.cos(field_centre[1] * np.pi / 180) + field_centre[0]
         dec_grid = map_grid[1] + field_centre[1]
     else:
         ra_grid = map_grid[0]
         dec_grid = map_grid[1]
-    # ra = dx / np.cos(field_centre[1] * np.pi / 180) + field_centre[0]
-    # dec = dx + field_centre[1]
 
-    # map_grid = np.array([ra, dec])
-
+    # indices[feed] = [[first, last] ra bin, [first, last] dec bin] of the grid covered by the feed.
     indices = np.zeros((n_det, 2, 2)).astype(int)
-    ps_chi2 = np.zeros((n_det, n_sb))
-    ps_chi2[:] = np.nan
+    ps_chi2 = np.full((n_det, n_sb), np.nan)
     map_list = [[None for _ in range(n_sb)] for _ in range(n_det)]
     for i in range(n_det):
         indices[i, 0, :] = np.digitize((np.min(ra[i]), np.max(ra[i])), ra_grid)
         indices[i, 1, :] = np.digitize((np.min(dec[i]), np.max(dec[i])), dec_grid)
-        # prevent overshooting
+        # Keep the indices inside the grid.
         indices[i, 0, 0] = max(1, indices[i, 0, 0])
-        indices[i, 0, 1] = max(
-            min(len(ra_grid) - 1, indices[i, 0, 1]), indices[i, 0, 0]
-        )
+        indices[i, 0, 1] = max(min(len(ra_grid) - 1, indices[i, 0, 1]), indices[i, 0, 0])
         indices[i, 1, 0] = max(1, indices[i, 1, 0])
-        indices[i, 1, 1] = max(
-            min(len(dec_grid) - 1, indices[i, 1, 1]), indices[i, 1, 0]
-        )
-
+        indices[i, 1, 1] = max(min(len(dec_grid) - 1, indices[i, 1, 1]), indices[i, 1, 0])
         ra_bins = ra_grid[indices[i, 0, 0] - 1 : indices[i, 0, 1] + 1]
         dec_bins = dec_grid[indices[i, 1, 0] - 1 : indices[i, 1, 1] + 1]
-        # print(indices[0])
-        # print(map_grid)
-        # print(ra_bins)
-        # print(dec_bins)
-        # sys.exit()
         if (len(ra_bins) <= 1) or (len(dec_bins) <= 1):
             continue
 
-        if len(dec_bins) - 1 != indices[i, 1, 1] - indices[i, 1, 0] + 1:
-            print(indices[i])
-            print(dec_bins)
-            print(len(dec_bins))
-            print(dec_grid)
-            print(len(dec_grid))
-            print(dec[i])
-            # sys.exit(1)
-
-        for j in range(n_sb):  ### should not need to be done per sideband.
+        for j in range(n_sb):
             if acc[i, j]:
-                map, nhit = make_map(
-                    ra[i], dec[i], ra_bins, dec_bins, tod[i, j], mask[i, j]
-                )
-                where = np.where(nhit > 0)
+                map, nhit = make_map(ra[i], dec[i], ra_bins, dec_bins, tod[i, j], mask[i, j])
+                seen = nhit > 0
                 rms = np.zeros_like(nhit)
-                rms[where] = (sigma0[i, j][None, None, :] / np.sqrt(nhit))[where]
-                # if i == 0 and j == 0:
-                # print(f"{scanid:9d}, {ra[i].min():2f}, {ra[i].max():.2f}, {dec[i].min():.2f}, {dec[i].max():.2f}, {ra_bins.shape[0]:3d}, {dec_bins.shape[0]:3d}, {ra_bins[0]:.2f}, {ra_bins[-1]:.2f}, {dec_bins[0]:.2f}, {dec_bins[-1]:.2f}, {np.nanmin(rms[rms!=0]):.5f}, {np.nanmax(nhit):.0f}")
-                # print(np.nanstd((tod[i, j, :, :] / sigma0[i, j, :, None]).flatten()))
-                # print(np.std(map[where] / rms[where]))
+                rms[seen] = (sigma0[i, j][None, None, :] / np.sqrt(nhit))[seen]
                 map_list[i][j] = [map, rms]
-                ps_chi2[i, j], Pk, ps_mean, ps_std, transfer, map, rms = get_sb_ps(
-                    ra[0],
-                    dec[0],
-                    ra_bins2,
-                    dec_bins2,
-                    tod[i, j],
-                    mask[i, j],
-                    sigma0[i, j],
-                    d_dec,
-                )
-                # np.save(f"data_test_WN/{obsid_info.scans[l]}_ps_chi2.npy", ps_chi2)
-                # np.save(f"data_test_WN/{obsid_info.scans[l]}_ps_map.npy", map)
-                # np.save(f"data_test_WN/{obsid_info.scans[l]}_ps_map_rms.npy", rms)
-                # np.save(f"data_test_WN/{obsid_info.scans[l]}_ps_misc.npy", np.array([n_k, d_th, dz]))
-
-    # np.save('ps_chi2_scan', ps_chi2)
+                ps_chi2[i, j] = get_sb_ps(ra[0], dec[0], ra_bins2, dec_bins2, tod[i, j], mask[i, j], sigma0[i, j], d_dec)
     insert_data_in_array(data, ps_chi2, "ps_chi2")
 
-    # add length of scan
-    duration = (mjd[-1] - mjd[0]) * 24 * 60  # in minutes
-    insert_data_in_array(data, duration, "scan_length")
+    insert_data_in_array(data, (mjd[-1] - mjd[0]) * 24 * 60, "scan_length")  # minutes
 
-    # saddlebags
+    # Saddlebag (receiver electronics group) of each feed.
     saddlebags = np.zeros((n_det, n_sb))
-    saddlebags[(0, 3, 4, 11, 12), :] = 1  # feeds 1, 4, 5, 13, 14
+    saddlebags[(0, 3, 4, 11, 12), :] = 1  # feeds 1, 4, 5, 12, 13
     saddlebags[(5, 13, 14, 15, 16), :] = 2  # feeds 6, 14, 15, 16, 17
     saddlebags[(1, 6, 17, 18, 19), :] = 3  # feeds 2, 7, 18, 19, (20)
     saddlebags[(2, 7, 8, 9, 10), :] = 4  # feeds 3, 8, 9, 10, 11
     insert_data_in_array(data, saddlebags, "saddlebag")
 
-    # add one over f of polyfilter components
-    sigma_poly = np.zeros((n_det, n_sb, 2))
-    fknee_poly = np.zeros((n_det, n_sb, 2))
-    alpha_poly = np.zeros((n_det, n_sb, 2))
-    sigma_poly[:] = np.nan
-    fknee_poly[:] = np.nan
-    alpha_poly[:] = np.nan
+    # 1/f noise of the two polynomial filter components.
+    sigma_poly = np.full((n_det, n_sb, 2), np.nan)
+    fknee_poly = np.full((n_det, n_sb, 2), np.nan)
+    alpha_poly = np.full((n_det, n_sb, 2), np.nan)
     for i in range(n_det):
         for j in range(n_sb):
             if acc[i, j]:
                 for l in range(2):
-                    sigma_poly[i, j, l], fknee_poly[i, j, l], alpha_poly[i, j, l] = (
-                        get_noise_params(tod_poly[i, j, l])
-                    )
-                    if np.isinf(sigma_poly[i, j, l]):
-                        pass
-                        # print('unable to fit noise params', scanid, i, j, l)
-                    elif np.isnan(sigma_poly[i, j, l]):
+                    sigma_poly[i, j, l], fknee_poly[i, j, l], alpha_poly[i, j, l] = get_noise_params(tod_poly[i, j, l])
+                    if np.isnan(sigma_poly[i, j, l]):
                         print("nan in timestream", scanid, i, j, l)
+    for l in range(2):
+        insert_data_in_array(data, sigma_poly[:, :, l], f"sigma_poly{l}")
+        insert_data_in_array(data, fknee_poly[:, :, l], f"fknee_poly{l}")
+        insert_data_in_array(data, alpha_poly[:, :, l], f"alpha_poly{l}")
 
-    insert_data_in_array(data, sigma_poly[:, :, 0], "sigma_poly0")
-    insert_data_in_array(data, fknee_poly[:, :, 0], "fknee_poly0")
-    insert_data_in_array(data, alpha_poly[:, :, 0], "alpha_poly0")
-    insert_data_in_array(data, sigma_poly[:, :, 1], "sigma_poly1")
-    insert_data_in_array(data, fknee_poly[:, :, 1], "fknee_poly1")
-    insert_data_in_array(data, alpha_poly[:, :, 1], "alpha_poly1")
-
-    # sb_mean
-    power_mean = np.zeros((n_det, n_sb))
-    sigma_mean = np.zeros((n_det, n_sb))
-    fknee_mean = np.zeros((n_det, n_sb))
-    alpha_mean = np.zeros((n_det, n_sb))
-    power_mean[:] = np.nan
-    sigma_mean[:] = np.nan
-    fknee_mean[:] = np.nan
-    alpha_mean[:] = np.nan
+    # Mean and 1/f noise of the sideband-mean timestream.
+    power_mean = np.full((n_det, n_sb), np.nan)
+    sigma_mean = np.full((n_det, n_sb), np.nan)
+    fknee_mean = np.full((n_det, n_sb), np.nan)
+    alpha_mean = np.full((n_det, n_sb), np.nan)
     for i in range(n_det):
         for j in range(n_sb):
             if acc[i, j]:
                 power_mean[i, j] = np.mean(sb_mean[i, j])
-                sigma_mean[i, j], fknee_mean[i, j], alpha_mean[i, j] = get_noise_params(
-                    sb_mean[i, j]
-                )
-                if np.isinf(sigma_mean[i, j]):
-                    pass
-                    # print('unable to fit noise params', scanid, i, j)
-                elif np.isnan(sigma_mean[i, j]):
-                    print(np.argwhere(np.isnan(sb_mean[i, j])))
+                sigma_mean[i, j], fknee_mean[i, j], alpha_mean[i, j] = get_noise_params(sb_mean[i, j])
+                if np.isnan(sigma_mean[i, j]):
                     print("nan in timestream", scanid, i, j)
-
-    insert_data_in_array(data, power_mean[:, :], "power_mean")
-    insert_data_in_array(data, sigma_mean[:, :], "sigma_mean")
-    insert_data_in_array(data, fknee_mean[:, :], "fknee_mean")
-    insert_data_in_array(data, alpha_mean[:, :], "alpha_mean")
+    insert_data_in_array(data, power_mean, "power_mean")
+    insert_data_in_array(data, sigma_mean, "sigma_mean")
+    insert_data_in_array(data, fknee_mean, "fknee_mean")
+    insert_data_in_array(data, alpha_mean, "alpha_mean")
 
     # Housekeeping data
     insert_data_in_array(data, airtemp, "airtemp")
@@ -990,209 +634,65 @@ def get_scan_stats(filepath, map_grid=None):
     insert_data_in_array(data, winddir, "winddir")
     insert_data_in_array(data, windspeed, "windspeed")
 
-    # sun and moon position
-    mean_el = mean_el[:, 0]
-    mean_az = mean_az[:, 0]
-
-    moon_dist = np.zeros((n_det, n_sb))
-    moon_angle = np.zeros((n_det, n_sb))
-    moon_central_sl = np.zeros((n_det, n_sb))
-    moon_outer_sl = np.zeros((n_det, n_sb))
-
-    sun_dist = np.zeros((n_det, n_sb))
-    sun_angle = np.zeros((n_det, n_sb))
-    sun_central_sl = np.zeros((n_det, n_sb))
-    sun_outer_sl = np.zeros((n_det, n_sb))
-
-    sun_elevation = np.zeros((n_det, n_sb))
-
+    # Sun and Moon: distance (deg) and direction angle from the pointing of each feed, and flags
+    # for being close to the central sidelobe (0-2) or to the outer sidelobes from the feed
+    # legs (0-2), which lie at 58-75 deg distance near the angles 0, 90, 180 and 270 deg.
     with solar_system_ephemeris.set("builtin"):
-        loc = coord.EarthLocation.of_site("OVRO")
-        time = Time(scan_mjd, format="mjd")
-        pole = np.array([mean_el, mean_az])
-        aa = AltAz(location=loc, obstime=time)
+        location = coord.EarthLocation.of_site("OVRO")
+        obstime = Time(scan_mjd, format="mjd")
+        aa = AltAz(location=location, obstime=obstime)
+        bodies = {name: get_body(name, obstime, location).transform_to(aa) for name in ["sun", "moon"]}
+    for name, body in bodies.items():
+        lat, lon = move_to_frame(np.array([mean_el, mean_az]), [body.alt.deg, body.az.deg])
+        dist = (90 - lat)[:, None]
+        angle = lon[:, None]
+        angle_mod90 = angle % 90
+        central_sl = 1.0 * (dist < 40) + 1.0 * (dist < 30)
+        outer_sl = (1.0 * (dist > 58.0) * (dist < 75.0) * ((angle_mod90 > 75.0) | (angle_mod90 < 15.0))
+                    + 1.0 * (dist > 63.0) * (dist < 70.0) * ((angle_mod90 > 82.0) | (angle_mod90 < 8.0)))
+        insert_data_in_array(data, dist, f"{name}_dist")
+        insert_data_in_array(data, angle, f"{name}_angle")
+        insert_data_in_array(data, central_sl, f"{name}_cent_sl")
+        insert_data_in_array(data, outer_sl, f"{name}_outer_sl")
+    insert_data_in_array(data, bodies["sun"].alt.deg, "sun_el")
 
-        sun = get_body("sun", time, loc)
-        cs = sun.transform_to(aa)
-        sun_elevation[:, :] = cs.alt.deg
+    # Far sidelobes 2-4 (sidelobe 1 always points at the ground): distance to the Sun and Moon,
+    # galactic latitude, distance to the galactic centre, and the summed Planck 30 GHz signal.
+    sidelobes = get_farsidelobe_altaz(np.mean(ra, axis=1), np.mean(dec, axis=1), aa, sidelobe_angle=65)[1:]
+    galactic_sl_signal = 0
+    for k, sidelobe in zip([2, 3, 4], sidelobes):
+        sl_az = sidelobe.az.radian[:, None]
+        sl_alt = sidelobe.alt.radian[:, None]
+        for name, body in bodies.items():
+            distance = np.rad2deg(coord.angular_separation(sl_az, sl_alt, body.az.radian, body.alt.radian))
+            insert_data_in_array(data, distance, f"{name}_dist_sl{k}")
+        galactic = sidelobe.transform_to("galactic")
+        insert_data_in_array(data, galactic.b.degree[:, None], f"galaxy_sl{k}_lat")
+        centre_dist = np.rad2deg(coord.angular_separation(np.deg2rad(galactic.l.degree), np.deg2rad(galactic.b.degree), 0, 0))
+        insert_data_in_array(data, centre_dist[:, None], f"galactic_center_dist_sl{k}")
+        galactic_sl_signal = galactic_sl_signal + read_off_galactic_emission(galactic)
+    insert_data_in_array(data, galactic_sl_signal[:, None], "galactic_sl_signal")
 
-        lat, lon = move_to_frame(pole, [cs.alt.deg, cs.az.deg])
-        theta_sun = 90 - lat
-        phi_sun = lon
-
-        sun_dist[:, :] = theta_sun[:, None]
-        sun_angle[:, :] = phi_sun[:, None]
-        sun_angle_mod90 = sun_angle % 90
-        sun_central_sl = 1.0 * (sun_dist < 40) + 1.0 * (sun_dist < 30)
-        cond_1 = (sun_dist > 58.0) * (sun_dist < 75.0) * (sun_angle_mod90 > 75.0)
-        cond_2 = (sun_dist > 58.0) * (sun_dist < 75.0) * (sun_angle_mod90 < 15.0)
-        cond_3 = (sun_dist > 63.0) * (sun_dist < 70.0) * (sun_angle_mod90 > 82.0)
-        cond_4 = (sun_dist > 63.0) * (sun_dist < 70.0) * (sun_angle_mod90 < 8.0)
-        sun_outer_sl = (
-            1.0 * cond_1 + 1.0 * cond_2 + 1.0 * cond_3 + 1.0 * cond_4
-        )  # can never be more than 2.0
-
-        moon = get_body("moon", time, loc)
-        cm = moon.transform_to(aa)
-
-        lat, lon = move_to_frame(pole, [cm.alt.deg, cm.az.deg])
-        theta_moon = 90 - lat
-        phi_moon = lon
-
-        moon_dist[:, :] = theta_moon[:, None]
-        moon_angle[:, :] = phi_moon[:, None]
-        moon_angle_mod90 = moon_angle % 90
-        moon_central_sl = 1.0 * (moon_dist < 40) + 1.0 * (moon_dist < 30)
-        cond_1 = (moon_dist > 58.0) * (moon_dist < 75.0) * (moon_angle_mod90 > 75.0)
-        cond_2 = (moon_dist > 58.0) * (moon_dist < 75.0) * (moon_angle_mod90 < 15.0)
-        cond_3 = (moon_dist > 63.0) * (moon_dist < 70.0) * (moon_angle_mod90 > 82.0)
-        cond_4 = (moon_dist > 63.0) * (moon_dist < 70.0) * (moon_angle_mod90 < 8.0)
-        moon_outer_sl = (
-            1.0 * cond_1 + 1.0 * cond_2 + 1.0 * cond_3 + 1.0 * cond_4
-        )  # can never be more than 2.0
-
-    insert_data_in_array(data, moon_dist, "moon_dist")
-    insert_data_in_array(data, moon_angle, "moon_angle")
-    insert_data_in_array(data, moon_central_sl, "moon_cent_sl")
-    insert_data_in_array(data, moon_outer_sl, "moon_outer_sl")
-    insert_data_in_array(data, sun_dist, "sun_dist")
-    insert_data_in_array(data, sun_angle, "sun_angle")
-    insert_data_in_array(data, sun_central_sl, "sun_cent_sl")
-    insert_data_in_array(data, sun_outer_sl, "sun_outer_sl")
-
-    insert_data_in_array(data, sun_elevation, "sun_el")
-
-    mean_ra = np.mean(ra, axis=1)
-    mean_dec = np.mean(dec, axis=1)
-
-    # Ignoring first sidelobe because it always points to the ground. 
-    # We only care about the far sidelobes in the sky here.
-    
-    sidelobe_coord = get_farsidelobe_altaz(mean_ra, mean_dec, aa, sidelobe_angle=65)[1:]
-
-    sl2_lon = np.ones((n_det, n_sb))
-    sl3_lon = np.ones((n_det, n_sb))
-    sl4_lon = np.ones((n_det, n_sb))
-
-    sl2_lat = np.ones((n_det, n_sb))
-    sl3_lat = np.ones((n_det, n_sb))
-    sl4_lat = np.ones((n_det, n_sb))
-
-    sl2_lon = sl2_lon * sidelobe_coord[0].az.radian[:, None]
-    sl3_lon = sl3_lon * sidelobe_coord[1].az.radian[:, None]
-    sl4_lon = sl4_lon * sidelobe_coord[2].az.radian[:, None]
-
-    sl2_lat = sl2_lat * sidelobe_coord[0].alt.radian[:, None]
-    sl3_lat = sl3_lat * sidelobe_coord[1].alt.radian[:, None]
-    sl4_lat = sl4_lat * sidelobe_coord[2].alt.radian[:, None] 
-
-
-    sun_dist_sl2 = np.rad2deg(
-        coord.angular_separation(sl2_lon, sl2_lat, cs.az.radian, cs.alt.radian)
-    )
-    sun_dist_sl3 = np.rad2deg(
-        coord.angular_separation(sl3_lon, sl3_lat, cs.az.radian, cs.alt.radian)
-    )
-    sun_dist_sl4 = np.rad2deg(
-        coord.angular_separation(sl4_lon, sl4_lat, cs.az.radian, cs.alt.radian)
-    )
-
-
-    moon_dist_sl2 = np.rad2deg(
-        coord.angular_separation(sl2_lon, sl2_lat, cm.az.radian, cm.alt.radian)
-    )
-    moon_dist_sl3 = np.rad2deg(
-        coord.angular_separation(sl3_lon, sl3_lat, cm.az.radian, cm.alt.radian)
-    )
-    moon_dist_sl4 = np.rad2deg(
-        coord.angular_separation(sl4_lon, sl4_lat, cm.az.radian, cm.alt.radian)
-    )
-
-    insert_data_in_array(data, sun_dist_sl2, "sun_dist_sl2")
-    insert_data_in_array(data, sun_dist_sl3, "sun_dist_sl3")
-    insert_data_in_array(data, sun_dist_sl4, "sun_dist_sl4")
-
-    insert_data_in_array(data, moon_dist_sl2, "moon_dist_sl2")
-    insert_data_in_array(data, moon_dist_sl3, "moon_dist_sl3")
-    insert_data_in_array(data, moon_dist_sl4, "moon_dist_sl4")
-
-    sidelobe_coord_galactic = [c.transform_to("galactic") for c in sidelobe_coord]
-
-    galaxy_sl2_lon = np.ones((n_det, n_sb))
-    galaxy_sl3_lon = np.ones((n_det, n_sb))
-    galaxy_sl4_lon = np.ones((n_det, n_sb))
-
-    galaxy_sl2_lat = np.ones((n_det, n_sb))
-    galaxy_sl3_lat = np.ones((n_det, n_sb))
-    galaxy_sl4_lat = np.ones((n_det, n_sb))
-
-    galaxy_sl2_lon = galaxy_sl2_lon * sidelobe_coord_galactic[0].l.degree[:, None]
-    galaxy_sl3_lon = galaxy_sl3_lon * sidelobe_coord_galactic[1].l.degree[:, None]
-    galaxy_sl4_lon = galaxy_sl4_lon * sidelobe_coord_galactic[2].l.degree[:, None]
-
-    galaxy_sl2_lat = galaxy_sl2_lat * sidelobe_coord_galactic[0].b.degree[:, None]
-    galaxy_sl3_lat = galaxy_sl3_lat * sidelobe_coord_galactic[1].b.degree[:, None]
-    galaxy_sl4_lat = galaxy_sl4_lat * sidelobe_coord_galactic[2].b.degree[:, None]
-
-    galactic_center_dist_sl2 = np.rad2deg(
-        coord.angular_separation(
-            np.deg2rad(galaxy_sl2_lon), np.deg2rad(galaxy_sl2_lat), 0, 0
-        )
-    )
-    galactic_center_dist_sl3 = np.rad2deg(
-        coord.angular_separation(
-            np.deg2rad(galaxy_sl3_lon), np.deg2rad(galaxy_sl3_lat), 0, 0
-        )
-    )
-    galactic_center_dist_sl4 = np.rad2deg(
-        coord.angular_separation(
-            np.deg2rad(galaxy_sl4_lon), np.deg2rad(galaxy_sl4_lat), 0, 0
-        )
-    )
-
-    insert_data_in_array(data, galaxy_sl2_lat, "galaxy_sl2_lat")
-    insert_data_in_array(data, galaxy_sl3_lat, "galaxy_sl3_lat")
-    insert_data_in_array(data, galaxy_sl4_lat, "galaxy_sl4_lat")
-
-    insert_data_in_array(data, galactic_center_dist_sl2, "galactic_center_dist_sl2")
-    insert_data_in_array(data, galactic_center_dist_sl3, "galactic_center_dist_sl3")
-    insert_data_in_array(data, galactic_center_dist_sl4, "galactic_center_dist_sl4")
-
-    
-    galactic_sl_signal = np.array([read_off_galactic_emission(sl) for sl in sidelobe_coord_galactic])
-    galactic_sl_signal = np.sum(galactic_sl_signal, axis=0)[:, None] * np.ones((n_det, n_sb))
-    insert_data_in_array(data, galactic_sl_signal, "galactic_sl_signal")
-    
-
-
-    ### perhaps a ps_xy and ps_z to distinguish frequency residuals from angular ones
-
-    filename = (
-        "/mn/stornext/d22/cmbco/comap/d16/protodir/sw_complete_" + fieldname + ".h5"
-    )
-    i_scan = int(str(scanid)[-2:]) - 2  # goes from 0 to n_scan
-    # print(scanid, i_scan)
-    n_sw = 14
-    sw_array = np.zeros((n_det, n_sw, n_sb))
+    # Standing-wave statistics sw_01-sw_14 (NaN when the standing-wave file or obsid is missing).
+    sw_array = np.full((n_det, 14, n_sb), np.nan)
+    i_scan = int(str(scanid)[-2:]) - 2  # scan number within the obsid, from 0
     try:
-        with h5py.File(filename, mode="r") as my_file:
-            sw = my_file["%07i/sw_stats" % obsid][()][:, i_scan]
-        sw_array[:, :, :] = sw[:, :, None]
-    except:
-        # print('problems with standing waves')
-        sw_array[:, :, :] = np.nan
-
-    for i in range(n_sw):
-        sw_str = "sw_%02i" % (i + 1)
-        insert_data_in_array(data, sw_array[:, i, :], sw_str)
-
-    ######## Here you can add new statistics  ##########
+        with h5py.File(f"/mn/stornext/d22/cmbco/comap/d16/protodir/sw_complete_{fieldname}.h5", mode="r") as my_file:
+            sw_array[:] = my_file["%07i/sw_stats" % obsid][()][:, i_scan][:, :, None]
+    except (OSError, KeyError, IndexError):
+        pass
+    for i in range(14):
+        insert_data_in_array(data, sw_array[:, i, :], "sw_%02i" % (i + 1))
 
     return data, [map_list, indices]
 
 
 def move_to_frame(ang_cent, ang):
-    # ang = {theta, phi}
+    """Express the direction ang = [lat, lon] (deg) in a frame whose pole is ang_cent = [lat, lon].
+
+    Returns [lat, lon] in the new frame (deg): 90 - lat is the distance from the pole, lon the
+    direction angle around it.
+    """
     lat = ang[0] * np.pi / 180.0
     lon = ang[1] * np.pi / 180.0
 
@@ -1233,6 +733,7 @@ def move_to_frame(ang_cent, ang):
 
 
 def pad_nans(tod):
+    """Replace each NaN by random noise with the mean and std of the 10 samples on each side."""
     n_pad = 10
     nan_indices = np.argwhere(np.isnan(tod))
 
@@ -1246,803 +747,363 @@ def pad_nans(tod):
 
 
 def get_noise_params(tod, samprate=50.0):
+    """Fit a 1/f noise model to the power spectrum of a timestream.
+
+    Returns (sigma0, fknee, alpha) of P(f) = sigma0^2 (1 + (f / fknee)^alpha), where sigma0 is
+    the white noise level from sample-to-sample differences. All three are inf if the fit fails.
+    """
     tod = tod[:-20]
     if not np.isfinite(np.mean(tod)):
         tod = pad_nans(tod)
-    dt = 1 / samprate  # seconds
-
     n = len(tod)
-    freq = fft.rfftfreq(n, dt)
-    p = np.abs(fft.rfft(tod)) ** 2 / (n)
+    freq = fft.rfftfreq(n, 1 / samprate)
+    p = np.abs(fft.rfft(tod)) ** 2 / n
+    # Mean power in 19 logarithmic frequency bins from 0.01 to 10 Hz.
     bins = np.logspace(-2, 1, 20)
     nmodes = np.histogram(freq, bins=bins)[0]
     bin_freqs = np.histogram(freq, bins=bins, weights=freq)[0] / nmodes
     ps = np.histogram(freq, bins=bins, weights=p)[0] / nmodes
-
     sigma0 = np.std(tod[1:] - tod[:-1]) / np.sqrt(2)
 
     def one_over_f(freq, alpha, fknee):
         return sigma0**2 * (1.0 + (freq / fknee) ** alpha)
 
-    try:
-        p0 = (-2, 5)
-
-        popt, pcov = curve_fit(
-            one_over_f, bin_freqs, ps, p0=p0, sigma=ps / np.sqrt(nmodes)
-        )
-        alpha = popt[0]
-        fknee = popt[1]
-    except:
+    # Try two starting guesses for (alpha, fknee).
+    for p0 in [(-2, 5), (-1, 10)]:
         try:
-            a = -1  # solve for alpha
-            p0 = (a, 10)
-
-            popt, pcov = curve_fit(
-                one_over_f, bin_freqs, ps, p0=p0, sigma=ps / np.sqrt(nmodes)
-            )
-            alpha = popt[0]
-            fknee = popt[1]
-        except:
-            return np.inf, np.inf, np.inf
-    #     print('unable to fit noise parameters')
-    #     print(ps)
-    #     # return np.nan, np.nan, np.nan
-    #     p0 = (-1, 10)
-    #     plt.loglog(freq, p)
-    #     plt.loglog(freq, sigma0 ** 2 + 0.0 * freq)
-    #     plt.loglog(bin_freqs, ps)
-    #     plt.loglog(bin_freqs, one_over_f(bin_freqs, *p0), 'g--', label='fit: alpha=%5.3f, fknee=%5.3f' % tuple(p0))
-    #     plt.show()
-    #     popt, pcov = curve_fit(one_over_f, bin_freqs, ps, p0=p0, sigma=ps/np.sqrt(nmodes))
-    #     sys.exit()
-    #     #
-    return sigma0, fknee, alpha
+            alpha, fknee = curve_fit(one_over_f, bin_freqs, ps, p0=p0, sigma=ps / np.sqrt(nmodes))[0]
+            return sigma0, fknee, alpha
+        except (RuntimeError, ValueError, TypeError, np.linalg.LinAlgError):
+            pass
+    return np.inf, np.inf, np.inf
 
 
-class ObsidData:
-    def __init__(self):
-        pass
+def get_scan_data(params, fields: dict, fieldname: str):
+    """Compute the statistics of all scans of one field, one obsid per MPI worker at a time.
 
+    Rank 0 hands out the obsids to the other ranks and collects the results.
 
-def get_scan_data(params, fields, fieldname, paralellize=True):
+    Returns:
+        On rank 0, scan_list (n_scans) and scan_data (n_scans, 20, 4, n_stats), sorted by scanid.
+        On the other ranks, (None, None).
+    """
     WORK_TAG = 1
     DIE_TAG = 2
-
-    if rank == 0:
-        l2_path = params.level2_dir
-        n_freqs = params.decimation_freqs
-        field = fields[fieldname]
-        tot_scans = field[2]
-        n_feeds = 20
-        n_sb = 4
-        n_stats = len(stats_list)
-
-        scan_list = np.zeros((tot_scans), dtype=np.int32)
-        scan_data = np.zeros((tot_scans, n_feeds, n_sb, n_stats), dtype=np.float32)
-
-        i_scan = 0
-        obsid_infos = []
-        for obsid in field[0]:
-            scans = field[1][obsid]
-            n_scans = len(scans)
-            obsid_info = ObsidData()
-            obsid_info.scans = scans
-            obsid_info.n_freqs = n_freqs
-            obsid_info.field = fieldname
-            obsid_info.l2_path = l2_path
-            obsid_infos.append(obsid_info)
-            i_scan += n_scans
-
-        n_tasks = len(obsid_infos)
-        print(f"Total of {n_tasks} tasks (obsids).")
-        i_scan = 0
-        tasks_done = 0
-        tasks_started = 0
-        proc_order = np.arange(1, Nproc)
-        np.random.shuffle(proc_order)
-
-        progress_bar = tqdm(total=n_tasks, ncols=80)
-        for iproc in range(Nproc - 1):
-            comm.send(obsid_infos[tasks_started], dest=proc_order[iproc], tag=WORK_TAG)
-            tasks_started += 1
-            if (
-                tasks_started == n_tasks
-            ):  # If we have more processes than tasks, kill the rest, and break the task-assigment loop.
-                for iirank in range(iproc, Nproc - 1):
-                    comm.send(-1, dest=proc_order[iirank], tag=DIE_TAG)
-                break
-            if params.distributed_starting:
-                time.sleep(0.5)
-            time.sleep(0.01)
-
-        while tasks_started < n_tasks:
-            status = MPI.Status()
-            scan_data_list = comm.recv(source=MPI.ANY_SOURCE, status=status)
-            tasks_done += 1
-            workerID = status.Get_source()
-            comm.send(obsid_infos[tasks_started], dest=workerID, tag=WORK_TAG)
-            tasks_started += 1
-            n_scans = len(scan_data_list)
-            scan_data[i_scan : i_scan + n_scans] = scan_data_list
-            scan_list[i_scan : i_scan + n_scans] = [
-                int(scaninfo[0, 0, 1]) for scaninfo in scan_data_list
-            ]
-            i_scan += n_scans
-            progress_bar.update(1)
-
-        while tasks_done < n_tasks:
-            status = MPI.Status()
-            scan_data_list = comm.recv(source=MPI.ANY_SOURCE, status=status)
-            tasks_done += 1
-            workerID = status.Get_source()
-            n_scans = len(scan_data_list)
-            scan_data[i_scan : i_scan + n_scans] = scan_data_list
-            scan_list[i_scan : i_scan + n_scans] = [
-                int(scaninfo[0, 0, 1]) for scaninfo in scan_data_list
-            ]
-            i_scan += n_scans
-            progress_bar.update(1)
-            workerID = status.Get_source()
-            comm.send(-1, dest=workerID, tag=DIE_TAG)
-            time.sleep(0.01)
-
-        for iproc in range(1, Nproc):
-            comm.send(-1, dest=iproc, tag=DIE_TAG)
-
-        # print(scan_data.shape)
-        # print(scan_data[0,0,0])
-        # scan_idx_in_scanid = np.argwhere(stats_list == "scanid")[0]
-        # print("Finalizing MPI section.")
-        # for iscan in range(tot_scans):
-        #     scan_data[iscan] = scan_data[iscan,0,0,1]
-
-        # print(scan_data.shape)
-        # print(scan_data[0,0,0])
-
-    else:
+    if rank != 0:
         while True:
             status = MPI.Status()
             obsid_info = comm.recv(source=0, tag=MPI.ANY_TAG, status=status)
             if status.Get_tag() == DIE_TAG:
-                break
-            scan_data_list = get_obsid_data(obsid_info)
-            comm.send(scan_data_list, dest=0)
+                return None, None
+            comm.send(get_obsid_data(obsid_info), dest=0)
 
-    if rank == 0:
-        sort_idxs = np.argsort(scan_list)
-        scan_list = scan_list[sort_idxs]
-        scan_data = scan_data[sort_idxs]
-        return scan_list, scan_data
-    else:
-        return None, None
+    field = fields[fieldname]
+    scan_list = np.zeros(field[2], dtype=np.int32)
+    scan_data = np.zeros((field[2], 20, 4, len(stats_list)), dtype=np.float32)
+    obsid_infos = [SimpleNamespace(scans=field[1][obsid], n_freqs=params.decimation_freqs, field=fieldname, l2_path=params.level2_dir,
+                                   debug_dir=params.accept_mod_debug_maps_dir)
+                   for obsid in field[0]]
+    n_tasks = len(obsid_infos)
+    print(f"Total of {n_tasks} tasks (obsids).")
 
+    # Give each worker (in random order) its first obsid. Workers without an obsid stop.
+    workers = np.arange(1, Nproc)
+    np.random.shuffle(workers)
+    tasks_started = 0
+    for worker in workers:
+        if tasks_started < n_tasks:
+            comm.send(obsid_infos[tasks_started], dest=worker, tag=WORK_TAG)
+            tasks_started += 1
+            if params.distributed_starting:
+                time.sleep(0.5)
+            time.sleep(0.01)
+        else:
+            comm.send(-1, dest=worker, tag=DIE_TAG)
 
-def get_obsid_data(obsid_info):
-    scans = obsid_info.scans
-    fieldname = obsid_info.field
-    l2_path = obsid_info.l2_path
-    n_freqs = obsid_info.n_freqs
-
-    ## set up map grid
-    info = patch_info[fieldname]
-    if fieldname == "NCP":
-        field_centre = [0, 0]
-    else:
-        field_centre = np.array(info[:2]).astype(float)
-    map_radius = int(info[2])  # degrees
-    pix_side = int(info[4]) * 4  # 8 arcmin
-
-    dx = np.linspace(-map_radius, map_radius, map_radius * 60 // pix_side + 1)
-    ra = dx / np.cos(field_centre[1] * np.pi / 180) + field_centre[0]
-    dec = dx + field_centre[1]
-
-    map_grid = np.array([ra, dec])
-    # print(map_grid)
-
-    n_scans = len(scans)
-    n_stats = len(stats_list)
-    n_feeds = 20
-    n_sb = 4
-    scan_data = np.zeros((n_scans, n_feeds, n_sb, n_stats), dtype=np.float32)
-    maps = []
+    # Collect the results. A worker that returns a result gets the next obsid, or a stop message.
     i_scan = 0
-    for scanid in scans:
-        filepath = (
-            os.path.join(l2_path, fieldname) + "/" + fieldname + "_0" + scanid + ".h5"
-        )
-        # filepath = l2_path + '/' + fieldname + '_0' + scanid + '.h5'
-        data, map = get_scan_stats(filepath, map_grid)
-        scan_data[i_scan] = data
-        maps.append(map)
-        i_scan += 1
+    progress_bar = tqdm(total=n_tasks, ncols=80)
+    for _ in range(n_tasks):
+        status = MPI.Status()
+        obsid_data = comm.recv(source=MPI.ANY_SOURCE, status=status)
+        n_scans = len(obsid_data)
+        scan_data[i_scan : i_scan + n_scans] = obsid_data
+        scan_list[i_scan : i_scan + n_scans] = obsid_data[:, 0, 0, stats_list.index("scanid")]
+        i_scan += n_scans
+        progress_bar.update(1)
+        if tasks_started < n_tasks:
+            comm.send(obsid_infos[tasks_started], dest=status.Get_source(), tag=WORK_TAG)
+            tasks_started += 1
+        else:
+            comm.send(-1, dest=status.Get_source(), tag=DIE_TAG)
 
-    (
-        ps_s_sb_chi2,
-        ps_s_feed_chi2,
-        ps_s_chi2,
-        ps_o_sb_chi2,
-        ps_o_feed_chi2,
-        ps_o_chi2,
-        ps_z_s_sb_chi2,
-        ps_xy_s_sb_chi2,
-    ) = get_power_spectra(maps, map_grid, n_freqs, obsid_info)
+    sort_idxs = np.argsort(scan_list)
+    return scan_list[sort_idxs], scan_data[sort_idxs]
 
-    insert_data_in_array(scan_data, ps_s_sb_chi2, "ps_s_sb_chi2", obsid=True)
-    insert_data_in_array(scan_data, ps_s_feed_chi2, "ps_s_feed_chi2", obsid=True)
-    insert_data_in_array(scan_data, ps_s_chi2, "ps_s_chi2", obsid=True)
-    insert_data_in_array(scan_data, ps_o_sb_chi2, "ps_o_sb_chi2", obsid=True)
-    insert_data_in_array(scan_data, ps_o_feed_chi2, "ps_o_feed_chi2", obsid=True)
-    insert_data_in_array(scan_data, ps_o_chi2, "ps_o_chi2", obsid=True)
 
-    insert_data_in_array(scan_data, ps_z_s_sb_chi2, "ps_z_s_sb_chi2", obsid=True)
-    insert_data_in_array(scan_data, ps_xy_s_sb_chi2, "ps_xy_s_sb_chi2", obsid=True)
+def get_obsid_data(obsid_info) -> np.ndarray:
+    """Compute the statistics of all scans of one obsid, including the power spectrum tests.
 
-    ## [map_list, indices]
-    # ## map_list[i][j] = [map, rms]
-    # print('exiting')
-    # sys.exit()
+    Returns:
+        scan_data: (n_scans, 20 feeds, 4 sidebands, n_stats).
+    """
+    fieldname = obsid_info.field
+    # Map grid of the field, from the patch definition file.
+    info = patch_info[fieldname]
+    field_centre = [0, 0] if fieldname == "NCP" else np.array(info[:2]).astype(float)
+    map_radius = int(info[2])  # degrees
+    pix_side = int(info[4]) * 4  # arcmin
+    dx = np.linspace(-map_radius, map_radius, map_radius * 60 // pix_side + 1)
+    map_grid = np.array([dx / np.cos(field_centre[1] * np.pi / 180) + field_centre[0], dx + field_centre[1]])
+
+    scan_data = np.zeros((len(obsid_info.scans), 20, 4, len(stats_list)), dtype=np.float32)
+    maps = []
+    for i_scan, scanid in enumerate(obsid_info.scans):
+        filepath = os.path.join(obsid_info.l2_path, fieldname, f"{fieldname}_0{scanid}.h5")
+        scan_data[i_scan], scan_maps = get_scan_stats(filepath, fieldname, map_grid)
+        maps.append(scan_maps)
+    for name, values in get_power_spectra(maps, map_grid, obsid_info.n_freqs, obsid_info).items():
+        insert_data_in_array(scan_data, values, name)
     return scan_data
 
 
-def get_power_spectra(maps, map_grid, n_freqs, obsid_info):
-    if int(obsid_info.scans[0][:-2]) > 28500:
-        is_slow = True
-    else:
-        is_slow = False
+def weighted_mean_map(weighted_sum: np.ndarray, weight_sum: np.ndarray):
+    """Noise-weighted mean map and its rms from the sums of map / rms^2 and of 1 / rms^2.
+
+    Pixels without data are zero in both outputs.
+    """
+    map = np.zeros_like(weight_sum)
+    rms = np.zeros_like(weight_sum)
+    seen = weight_sum > 0
+    map[seen] = weighted_sum[seen] / weight_sum[seen]
+    rms[seen] = np.sqrt(1.0 / weight_sum[seen])
+    return map, rms
+
+
+def save_debug_maps(debug_dir: str, prefix: str, arrays: dict):
+    """Save each array as <debug_dir>/<prefix>_<name>.npy, if debug_dir is set."""
+    if debug_dir:
+        for name, array in arrays.items():
+            np.save(f"{debug_dir}/{prefix}_{name}.npy", array)
+
+
+def get_power_spectra(maps: list, map_grid: np.ndarray, n_freqs: int, obsid_info) -> dict:
+    """Power spectrum chi2 tests for all scans of one obsid.
+
+    The binned map of each scan, feed and sideband (from get_scan_stats) is tested alone, and
+    noise-weighted sums of them are tested per feed, per scan (s) and per obsid (o), also per
+    feed and sideband of the obsid. Each power spectrum is compared with white-noise simulations
+    (get_ps_chi2). ps_z and ps_xy test the frequency (1D) and angular (2D) power spectra of
+    each scan, feed and sideband.
+
+    Returns:
+        dict: statistic name -> array (n_scans, 20 feeds, 4 sidebands). NaN where there is no data.
+    """
+    # Obsids after 28500 have the slow scanning speed, with their own transfer functions.
+    is_slow = int(obsid_info.scans[0][:-2]) > 28500
     n_feeds = 20
     n_sb = 4
     n_k = 10
     n_scans = len(maps)
     ra, dec = map_grid
-    h = 0.7
-    deg2Mpc = 76.22 / h
-    GHz2Mpc = 699.62 / h * (1 + 2.9) ** 2 / 115
-
-    d_dec = dec[1] - dec[0]
-    d_th = d_dec * deg2Mpc
-
-    dz = 32.2e-3 * GHz2Mpc
+    d_th = (dec[1] - dec[0]) * DEG2MPC
+    misc = np.array([n_k, d_th, DZ])  # saved with the debug maps
+    obsid = obsid_info.scans[0][:-2]
+    debug_dir = obsid_info.debug_dir
 
     ps_s_sb_chi2 = np.zeros((n_scans, n_feeds, n_sb))
     ps_s_feed_chi2 = np.zeros((n_scans, n_feeds, n_sb))
     ps_s_chi2 = np.zeros((n_scans, n_feeds, n_sb))
-    # ps_s_stackp_chi2 = np.zeros((n_scans, n_feeds, n_sb))
-    # ps_s_stackfp_chi2 = np.zeros((n_scans, n_feeds, n_sb))
     ps_o_sb_chi2 = np.zeros((n_scans, n_feeds, n_sb))
     ps_o_feed_chi2 = np.zeros((n_scans, n_feeds, n_sb))
     ps_o_chi2 = np.zeros((n_scans, n_feeds, n_sb))
-
     ps_xy_s_sb_chi2 = np.zeros((n_scans, n_feeds, n_sb))
     ps_z_s_sb_chi2 = np.zeros((n_scans, n_feeds, n_sb))
 
-    # ps_o_stackp_chi2 = np.zeros((n_scans, n_feeds, n_sb))
-    # ps_o_stackfp_chi2 = np.zeros((n_scans, n_feeds, n_sb))
-    sum_obsid = np.zeros(
-        (len(ra) - 1, len(dec) - 1, n_sb, n_freqs)
-    )  # np.zeros((len(ra), len(dec), 64))
+    # Sums of map / rms^2 and 1 / rms^2 on the field grid, for the whole obsid and per feed.
+    sum_obsid = np.zeros((len(ra) - 1, len(dec) - 1, n_sb, n_freqs))
     div_obsid = np.zeros_like(sum_obsid)
-    sum_sb_obsid = np.zeros(
-        (n_feeds, len(ra) - 1, len(dec) - 1, n_sb, n_freqs)
-    )  # np.zeros((len(ra), len(dec), 64))
+    sum_sb_obsid = np.zeros((n_feeds, len(ra) - 1, len(dec) - 1, n_sb, n_freqs))
     div_sb_obsid = np.zeros_like(sum_sb_obsid)
-    ind_feed = []  # np.zeros((n_scans, n_feeds, 2, 2)).astype(int)
+    ind_feed = []
     accepted = np.zeros((n_scans, n_feeds, n_sb))
-    for l in range(n_scans):  # need tests for if a scan is
+    for l in range(n_scans):
         map_list, indices = maps[l]
-        # if l == 0:
-        #     with open('scan1map.pkl','wb') as my_file:
-        #         pickle.dump(maps[l],my_file)
-        # np.save('scan1map.npy', maps[l])
-        sum_scan = np.zeros(
-            (len(ra) - 1, len(dec) - 1, n_sb, n_freqs)
-        )  # np.zeros((len(ra), len(dec), 64))
+        scan = obsid_info.scans[l]
+        sum_scan = np.zeros((len(ra) - 1, len(dec) - 1, n_sb, n_freqs))
         div_scan = np.zeros_like(sum_scan)
         ind_feed.append(indices)
         for i in range(n_feeds):
-            # ra_bins = map_grid[0][indices[i, 0, 0] - 1:indices[i, 0, 1] + 1]
-            # dec_bins = map_grid[1][indices[i, 1, 0] - 1:indices[i, 1, 1] + 1]
             ind = indices[i]
-            # print(indices)
-            map_feed = np.zeros(
-                (ind[0, 1] - ind[0, 0] + 1, ind[1, 1] - ind[1, 0] + 1, n_sb, n_freqs)
-            )  # np.zeros((len(ra), len(dec), 64))
+            # Grid cells covered by this feed (the indices start at 1).
+            cells = (slice(ind[0, 0] - 1, ind[0, 1]), slice(ind[1, 0] - 1, ind[1, 1]))
+            map_feed = np.zeros((ind[0, 1] - ind[0, 0] + 1, ind[1, 1] - ind[1, 0] + 1, n_sb, n_freqs))
             rms_feed = np.zeros_like(map_feed)
             for j in range(n_sb):
                 if not map_list[i][j]:
                     ps_s_sb_chi2[l, i, j] = np.nan
                     ps_z_s_sb_chi2[l, i, j] = np.nan
                     ps_xy_s_sb_chi2[l, i, j] = np.nan
-                else:
-                    accepted[l, i, j] = 1.0
-                    map, rms = map_list[i][
-                        j
-                    ]  ######### ######################### flip frequencies!! ############################# #################
+                    continue
+                accepted[l, i, j] = 1.0
+                map, rms = map_list[i][j]
+                ps_s_sb_chi2[l, i, j] = get_ps_chi2(map, rms, n_k, d_th, DZ, is_slow=is_slow, name="s_sb")
+                save_debug_maps(debug_dir, f"{scan}_ps_s_sb", {"chi2": ps_s_sb_chi2, "map": map, "map_rms": rms, "misc": misc})
+                ps_z_s_sb_chi2[l, i, j], ps_xy_s_sb_chi2[l, i, j] = get_ps_1d2d_chi2(map, rms, n_k, d_th, DZ)
+                save_debug_maps(debug_dir, scan, {"ps_z_s_sb_chi2": ps_z_s_sb_chi2, "ps_xy_s_sb_chi2": ps_xy_s_sb_chi2,
+                                                  "ps_z_xy_s_sb_map": map, "ps_z_xy_s_sb_map_rms": rms, "ps_z_xy_s_sb_misc": misc})
+                map_feed[:, :, j, :] = map
+                rms_feed[:, :, j, :] = rms
+                seen = rms > 0
+                sum_sb_obsid[i, cells[0], cells[1], j][seen] += map[seen] / rms[seen] ** 2
+                div_sb_obsid[i, cells[0], cells[1], j][seen] += 1.0 / rms[seen] ** 2
 
-                    # print(map[:,:,10])
-                    # print(rms[:,:,10])
-                    ps_s_sb_chi2[l, i, j] = get_ps_chi2(
-                        map, rms, n_k, d_th, dz, is_slow=is_slow, name="s_sb"
-                    )  # , Pk, ps_mean, ps_std, transfer
-                    if len(params.accept_mod_debug_maps_dir) > 0:
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_sb_chi2.npy",
-                            ps_s_sb_chi2,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_sb_map.npy",
-                            map,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_sb_map_rms.npy",
-                            rms,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_sb_misc.npy",
-                            np.array([n_k, d_th, dz]),
-                        )
-
-                    ps_z_s_sb_chi2[l, i, j], ps_xy_s_sb_chi2[l, i, j] = (
-                        get_ps_1d2d_chi2(map, rms, n_k, d_th, dz)
-                    )
-                    if len(params.accept_mod_debug_maps_dir) > 0:
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_z_s_sb_chi2.npy",
-                            ps_z_s_sb_chi2,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_xy_s_sb_chi2.npy",
-                            ps_xy_s_sb_chi2,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_z_xy_s_sb_map.npy",
-                            map,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_z_xy_s_sb_map_rms.npy",
-                            rms,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_z_xy_s_sb_misc.npy",
-                            np.array([n_k, d_th, dz]),
-                        )
-
-                    chi2 = ps_s_sb_chi2[l, i, j]
-                    # if np.isnan(chi2):
-                    #     print("Nan in chi2")
-                    #     print(map[np.isnan(map)])
-                    #     print(rms[np.isnan(rms)])
-                    # sys.exit()
-                    map_feed[:, :, j, :] = map
-                    rms_feed[:, :, j, :] = rms
-
-                    where = np.where(rms > 0)
-                    sum_sb_obsid[
-                        i, ind[0, 0] - 1 : ind[0, 1], ind[1, 0] - 1 : ind[1, 1], j, :
-                    ][where] += (map[where] / rms[where] ** 2)
-                    div_sb_obsid[
-                        i, ind[0, 0] - 1 : ind[0, 1], ind[1, 0] - 1 : ind[1, 1], j, :
-                    ][where] += (1.0 / rms[where] ** 2)
-            if np.sum(accepted[l, i, :]) == 0:
+            if np.sum(accepted[l, i]) == 0:
                 ps_s_feed_chi2[l, i, :] = np.nan
-            else:
-                # if ((l == 0) and (i == 0)):
-                #     np.save('map_feed.npy', map_feed)
-                #     np.save('rms_feed.npy', rms_feed)
+                continue
+            # All sidebands of the feed together: frequency axis = sideband x frequency.
+            nx, ny = map_feed.shape[:2]
+            ps_s_feed_chi2[l, i, :] = get_ps_chi2(map_feed.reshape(nx, ny, -1), rms_feed.reshape(nx, ny, -1), n_k, d_th, DZ, is_slow=is_slow, name="s_feed")
+            save_debug_maps(debug_dir, f"{scan}_ps_s_feed", {"chi2": ps_s_feed_chi2, "map": map_feed.reshape(nx, ny, -1),
+                                                             "map_rms": rms_feed.reshape(nx, ny, -1), "misc": misc})
+            seen = rms_feed > 0.0
+            sum_scan[cells][seen] += map_feed[seen] / rms_feed[seen] ** 2
+            div_scan[cells][seen] += 1.0 / rms_feed[seen] ** 2
 
-                sh = map_feed.shape
+        if np.sum(accepted[l]) == 0:
+            ps_s_chi2[l] = np.nan
+            continue
+        # All feeds of the scan together, on the part of the grid covered by the feeds.
+        map_scan, rms_scan = weighted_mean_map(sum_scan, div_scan)
+        nx, ny = map_scan.shape[:2]
+        indices = np.ma.masked_equal(indices, 0, copy=False).astype(int)
+        min_ind = np.min(indices[:, :, 0], axis=0)
+        max_ind = np.max(indices[:, :, 1], axis=0)
+        cover = (slice(min_ind[0] - 1, max_ind[0]), slice(min_ind[1] - 1, max_ind[1]))
+        map_scan = map_scan.reshape(nx, ny, -1)[cover]
+        rms_scan = rms_scan.reshape(nx, ny, -1)[cover]
+        ps_s_chi2[l] = get_ps_chi2(map_scan, rms_scan, n_k, d_th, DZ, is_slow=is_slow, name="s")
+        save_debug_maps(debug_dir, f"{scan}_ps_s", {"chi2": ps_s_chi2, "map": map_scan, "map_rms": rms_scan, "misc": misc})
+        seen = div_scan > 0.0
+        sum_obsid[seen] += sum_scan[seen]
+        div_obsid[seen] += div_scan[seen]
 
-                ps_s_feed_chi2[l, i, :] = get_ps_chi2(
-                    map_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    rms_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    n_k,
-                    d_th,
-                    dz,
-                    is_feed=True,
-                    is_slow=is_slow,
-                    name="s_feed",
-                )
-                if len(params.accept_mod_debug_maps_dir) > 0:
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_feed_chi2.npy",
-                        ps_s_feed_chi2,
-                    )
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_feed_map.npy",
-                        map_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    )
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_feed_map_rms.npy",
-                        rms_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    )
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_feed_misc.npy",
-                        np.array([n_k, d_th, dz]),
-                    )
-                where = np.where(rms_feed > 0.0)
-                sum_scan[
-                    indices[i, 0, 0] - 1 : indices[i, 0, 1],
-                    indices[i, 1, 0] - 1 : indices[i, 1, 1],
-                    :,
-                    :,
-                ][where] += (
-                    map_feed[where] / rms_feed[where] ** 2
-                )
-                div_scan[
-                    indices[i, 0, 0] - 1 : indices[i, 0, 1],
-                    indices[i, 1, 0] - 1 : indices[i, 1, 1],
-                    :,
-                    :,
-                ][where] += (
-                    1.0 / rms_feed[where] ** 2
-                )
-        if np.sum(accepted[l, :, :].flatten()) == 0:
-            ps_s_chi2[l, :, :] = np.nan
-        else:
-            map_scan = np.zeros_like(sum_scan)
-            rms_scan = np.zeros_like(sum_scan)
-            where = np.where(div_scan > 0.0)
-            map_scan[where] = sum_scan[where] / div_scan[where]
-            rms_scan[where] = np.sqrt(1.0 / div_scan[where])
-            sh = map_scan.shape
-            map_scan = map_scan.reshape((sh[0], sh[1], n_sb * n_freqs))
-            rms_scan = rms_scan.reshape((sh[0], sh[1], n_sb * n_freqs))
-            indices = np.ma.masked_equal(indices, 0, copy=False).astype(int)
-            min_ind = np.min(
-                indices[:, :, 0], axis=0
-            )  ## only use the non-masked sidebands
-            max_ind = np.max(indices[:, :, 1], axis=0)
-            # print(min_ind, max_ind)
-            # print(map_scan.shape)
-            ps_s_chi2[l, :, :] = get_ps_chi2(
-                map_scan[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-                rms_scan[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-                n_k,
-                d_th,
-                dz,
-                is_feed=True,
-                is_slow=is_slow,
-                name="s",
-            )
-            if len(params.accept_mod_debug_maps_dir) > 0:
-                np.save(
-                    f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_chi2.npy",
-                    ps_s_chi2,
-                )
-                np.save(
-                    f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_map.npy",
-                    map_scan[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-                )
-                np.save(
-                    f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_map_rms.npy",
-                    rms_scan[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-                )
-                np.save(
-                    f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[l]}_ps_s_misc.npy",
-                    np.array([n_k, d_th, dz]),
-                )
-            sum_obsid[where] += sum_scan[where]
-            div_obsid[where] += div_scan[where]
-    if np.sum(accepted[:, :, :].flatten()) == 0:
+    if np.sum(accepted) == 0:
         ps_o_sb_chi2[:] = np.nan
         ps_o_feed_chi2[:] = np.nan
         ps_o_chi2[:] = np.nan
     else:
-        map_obsid = np.zeros_like(sum_obsid)
-        rms_obsid = np.zeros_like(sum_obsid)
-        where = np.where(div_obsid > 0.0)
-        map_obsid[where] = sum_obsid[where] / div_obsid[where]
-        rms_obsid[where] = np.sqrt(1.0 / div_obsid[where])
-        sh = map_obsid.shape
-        map_obsid = map_obsid.reshape((sh[0], sh[1], n_sb * n_freqs))
-        rms_obsid = rms_obsid.reshape((sh[0], sh[1], n_sb * n_freqs))
-
-        ind_feed = np.array(ind_feed).astype(int)
-        ind_feed = np.ma.masked_equal(ind_feed, 0, copy=False).astype(int)
+        # All scans of the obsid together, on the part of the grid covered by any feed.
+        map_obsid, rms_obsid = weighted_mean_map(sum_obsid, div_obsid)
+        nx, ny = map_obsid.shape[:2]
+        ind_feed = np.ma.masked_equal(np.array(ind_feed).astype(int), 0, copy=False).astype(int)
         min_ind = np.min(ind_feed[:, :, :, 0], axis=(0, 1))
         max_ind = np.max(ind_feed[:, :, :, 1], axis=(0, 1))
-        ps_o_chi2[:, :, :] = get_ps_chi2(
-            map_obsid[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-            rms_obsid[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-            n_k,
-            d_th,
-            dz,
-            is_feed=True,
-            is_slow=is_slow,
-            name="o",
-        )
-        if len(params.accept_mod_debug_maps_dir) > 0:
-            np.save(
-                f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_ps_o_chi2.npy",
-                ps_o_chi2,
-            )
-            np.save(
-                f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_ps_o_map.npy",
-                map_obsid[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-            )
-            np.save(
-                f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_ps_o_map_rms.npy",
-                rms_obsid[min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]],
-            )
-            np.save(
-                f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_ps_o_misc.npy",
-                np.array([n_k, d_th, dz]),
-            )
+        cover = (slice(min_ind[0] - 1, max_ind[0]), slice(min_ind[1] - 1, max_ind[1]))
+        map_obsid = map_obsid.reshape(nx, ny, -1)[cover]
+        rms_obsid = rms_obsid.reshape(nx, ny, -1)[cover]
+        ps_o_chi2[:] = get_ps_chi2(map_obsid, rms_obsid, n_k, d_th, DZ, is_slow=is_slow, name="o")
+        save_debug_maps(debug_dir, f"{obsid}_ps_o", {"chi2": ps_o_chi2, "map": map_obsid, "map_rms": rms_obsid, "misc": misc})
 
-        # sum_sb_obsid = np.zeros((n_feeds, len(ra), len(dec), n_sb, 64))
+        # All scans of the obsid together, per feed and sideband, and per feed.
         for i in range(n_feeds):
             min_ind = np.min(ind_feed[:, i, :, 0], axis=0)
             max_ind = np.max(ind_feed[:, i, :, 1], axis=0)
-
+            cover = (slice(min_ind[0] - 1, max_ind[0]), slice(min_ind[1] - 1, max_ind[1]))
             for j in range(n_sb):
                 if np.sum(accepted[:, i, j]) == 0:
                     ps_o_sb_chi2[:, i, j] = np.nan
-                else:
-                    map_sb = np.zeros((len(ra), len(dec), n_freqs))
-                    rms_sb = np.zeros((len(ra), len(dec), n_freqs))
-                    where = np.where(div_sb_obsid[i, :, :, j, :] > 0)
-                    map_sb[where] = (
-                        sum_sb_obsid[i, :, :, j, :][where]
-                        / div_sb_obsid[i, :, :, j, :][where]
-                    )
-                    rms_sb[where] = np.sqrt(1.0 / div_sb_obsid[i, :, :, j, :][where])
-                    ps_o_sb_chi2[:, i, j] = get_ps_chi2(
-                        map_sb[
-                            min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]
-                        ],
-                        rms_sb[
-                            min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]
-                        ],
-                        n_k,
-                        d_th,
-                        dz,
-                        is_slow=is_slow,
-                        name="o_sb",
-                    )
-                    if len(params.accept_mod_debug_maps_dir) > 0:
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_sb{j}_ps_o_sb_chi2.npy",
-                            ps_o_sb_chi2,
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_sb{j}_ps_o_sb_map.npy",
-                            map_sb[
-                                min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]
-                            ],
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_sb{j}_ps_o_sb_map_rms.npy",
-                            rms_sb[
-                                min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]
-                            ],
-                        )
-                        np.save(
-                            f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_sb{j}_ps_o_sb_misc.npy",
-                            np.array([n_k, d_th, dz]),
-                        )
+                    continue
+                map_sb, rms_sb = weighted_mean_map(sum_sb_obsid[i, :, :, j], div_sb_obsid[i, :, :, j])
+                ps_o_sb_chi2[:, i, j] = get_ps_chi2(map_sb[cover], rms_sb[cover], n_k, d_th, DZ, is_slow=is_slow, name="o_sb")
+                save_debug_maps(debug_dir, f"{obsid}_f{i}_sb{j}_ps_o_sb", {"chi2": ps_o_sb_chi2, "map": map_sb[cover],
+                                                                           "map_rms": rms_sb[cover], "misc": misc})
 
-            if np.sum(accepted[:, i, :].flatten()) == 0:
-                ps_o_feed_chi2[:, i, :] = np.nan
-            else:
-                map_feed = np.zeros(
-                    (len(ra), len(dec), n_sb, n_freqs)
-                )  # np.zeros((max_ind[0] - min_ind[0] + 2, max_ind[1] - min_ind[1] + 2, n_sb, 64)) #np.zeros((len(ra), len(dec), n_sb, 64))
-                rms_feed = np.zeros_like(map_feed)
-                where = where = np.where(div_sb_obsid[i, :, :, :, :] > 0)
-                map_feed[where] = (
-                    sum_sb_obsid[i, :, :, :, :][where]
-                    / div_sb_obsid[i, :, :, :, :][where]
-                )
-                rms_feed[where] = np.sqrt(1.0 / div_sb_obsid[i, :, :, :, :][where])
-                map_feed = map_feed[
-                    min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]
-                ]
-                rms_feed = rms_feed[
-                    min_ind[0] - 1 : max_ind[0], min_ind[1] - 1 : max_ind[1]
-                ]
-                sh = map_feed.shape
-                ps_o_feed_chi2[:, i, :] = get_ps_chi2(
-                    map_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    rms_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    n_k,
-                    d_th,
-                    dz,
-                    is_feed=True,
-                    is_slow=is_slow,
-                    name="o_feed",
-                )
-                if len(params.accept_mod_debug_maps_dir) > 0:
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_ps_o_feed_chi2.npy",
-                        ps_o_feed_chi2,
-                    )
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_ps_o_feed_map.npy",
-                        map_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    )
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_ps_o_feed_map_rms.npy",
-                        rms_feed.reshape((sh[0], sh[1], n_sb * n_freqs)),
-                    )
-                    np.save(
-                        f"{params.accept_mod_debug_maps_dir}/{obsid_info.scans[0][:-2]}_f{i}_ps_o_feed_misc.npy",
-                        np.array([n_k, d_th, dz]),
-                    )
+            if np.sum(accepted[:, i]) == 0:
+                ps_o_feed_chi2[:, i] = np.nan
+                continue
+            map_feed, rms_feed = weighted_mean_map(sum_sb_obsid[i], div_sb_obsid[i])
+            nx, ny = map_feed[cover].shape[:2]
+            map_feed = map_feed[cover].reshape(nx, ny, -1)
+            rms_feed = rms_feed[cover].reshape(nx, ny, -1)
+            ps_o_feed_chi2[:, i, :] = get_ps_chi2(map_feed, rms_feed, n_k, d_th, DZ, is_slow=is_slow, name="o_feed")
+            save_debug_maps(debug_dir, f"{obsid}_f{i}_ps_o_feed", {"chi2": ps_o_feed_chi2, "map": map_feed, "map_rms": rms_feed, "misc": misc})
 
-    return (
-        ps_s_sb_chi2,
-        ps_s_feed_chi2,
-        ps_s_chi2,
-        ps_o_sb_chi2,
-        ps_o_feed_chi2,
-        ps_o_chi2,
-        ps_z_s_sb_chi2,
-        ps_xy_s_sb_chi2,
-    )
-    # return (ps_s_sb_chi2, ps_s_feed_chi2, ps_s_chi2, ps_s_stackp_chi2, ps_s_stackfp_chi2, ps_o_sb_chi2,
-    #         ps_o_feed_chi2, ps_o_chi2, ps_o_stackp_chi2, ps_o_stackfp_chi2)
+    return {
+        "ps_s_sb_chi2": ps_s_sb_chi2,
+        "ps_s_feed_chi2": ps_s_feed_chi2,
+        "ps_s_chi2": ps_s_chi2,
+        "ps_o_sb_chi2": ps_o_sb_chi2,
+        "ps_o_feed_chi2": ps_o_feed_chi2,
+        "ps_o_chi2": ps_o_chi2,
+        "ps_z_s_sb_chi2": ps_z_s_sb_chi2,
+        "ps_xy_s_sb_chi2": ps_xy_s_sb_chi2,
+    }
 
 
-def get_ps_chi2(map, rms, n_k, d_th, dz, is_feed=False, is_slow=False, name=""):
-    # if is_slow:
-    #     with h5py.File("/mn/stornext/d5/data/nilsoles/nils/pipeline/power_spectrum/transfer_functions/tf_slow_scans.h5", "r") as f:
-    #         tf = f["/spherically_averaged/transfer_function"][2:]
-    #         k_tf = f["/spherically_averaged/k_bin_centers"][2:]
-    # else:
-    #     with h5py.File("/mn/stornext/d5/data/nilsoles/nils/pipeline/power_spectrum/transfer_functions/tf_fast_scans.h5", "r") as f:
-    #         tf = f["/spherically_averaged/transfer_function"][2:]
-    #         k_tf = f["/spherically_averaged/k_bin_centers"][2:]
+def get_ps_chi2(map, rms, n_k, d_th, dz, is_slow=False, name=""):
+    """Power spectrum chi2 of a map against white-noise simulations with the same rms.
 
-    # tf_interp_log = CubicSpline(np.log10(k_tf), np.log10(tf))
-    # def tf_interp(k_tf):
-    #     return 10**tf_interp_log(np.log10(k_tf))
-
-    if is_slow:
-        speed = "slow"
-    else:
-        speed = "fast"
-    transfer = np.load(f"{current}/TFs/{name}_tf_median_{speed}.npy")
-
-    where = np.where(rms > 0)
+    The power spectrum is divided by the transfer function TFs/<name>_tf_median_<slow|fast>.npy,
+    which describes how much power the pipeline filters remove. Returns NaN if fewer than 5
+    k bins have power.
+    """
+    transfer = np.load(f"{current}/TFs/{name}_tf_median_{'slow' if is_slow else 'fast'}.npy")
+    seen = rms > 0
     k_bin_edges = np.logspace(-1.8, np.log10(0.5), n_k)
     w = np.zeros_like(rms)
-    w[where] = 1 / rms[where] ** 2
+    w[seen] = 1 / rms[seen] ** 2
 
-    Pk, k, nmodes = compute_power_spec3d(w * map, k_bin_edges, d_th, d_th, dz)
-    # print(n_k, Pk.shape, transfer.shape)
-    where = np.where((Pk > 0) * np.isfinite(transfer))
-
-    n_sim = 100  # 20
-    ps_arr = np.zeros((n_sim, n_k - 1))
-    for l in range(n_sim):
+    Pk = compute_power_spec3d(w * map, k_bin_edges, d_th, d_th, dz)[0]
+    use = (Pk > 0) * np.isfinite(transfer)
+    ps_arr = np.zeros((100, n_k - 1))
+    for l in range(100):
         map_n = np.random.randn(*rms.shape) * rms
         ps_arr[l] = compute_power_spec3d(w * map_n, k_bin_edges, d_th, d_th, dz)[0]
-
-    # transfer = 1.0 / np.exp((0.055/k) ** 2.5)  # 6.7e5 / np.exp((0.055/k) ** 2.5)#1.0 / np.exp((0.03/k) ** 2)   ######## Needs to be tested!
-
-    ps_mean = np.mean(ps_arr, axis=0)
-
-    # if is_feed:
-    # transfer4 = 1.0 / np.exp((0.050/k) ** 5.5)  + 1e-6
-    # transfer = np.array([7.08265320e-07, 1.30980902e-06, 1.87137602e-01, 4.91884922e-01, 6.48433271e-01, 8.27296733e-01, 8.85360854e-01, 8.14043197e-01, 8.03513664e-01]) #1.0 / np.exp((0.050/k) ** 5.5) + 1e-6
-    # with open("feed_ps.txt", "ab") as myfile:
-    #     np.savetxt(myfile, np.array([Pk, ps_mean]).T)
-
-    ps_std = np.std(ps_arr, axis=0) / transfer
-    Pk = Pk / transfer
-
-    n_chi2 = len(Pk[where])
-    if n_chi2 < 5:
+    if np.sum(use) < 5:
         return np.nan
-    chi = np.sum(((Pk[where] - ps_mean[where]) / ps_std[where]) ** 3)
-    chi2 = np.sign(chi) * np.abs(
-        (np.sum(((Pk[where] - ps_mean[where]) / ps_std[where]) ** 2) - n_chi2)
-        / np.sqrt(2 * n_chi2)
-    )
-
-    # if (chi2 > 20.0) and is_feed:
-    #     plt.errorbar(k, Pk * transfer, ps_std)
-    #     plt.loglog(k, transfer * ps_mean[-1])
-    #     plt.loglog(k, ps_mean * transfer)
-    #     print(k, ps_std * transfer)
-    #     print(chi2)
-    #     plt.figure()
-
-    #     plt.imshow(map[3, :, :] * w[3, :, :], interpolation=None)
-    #     plt.show()
-    return chi2  # , Pk, ps_mean, ps_std, transfer
+    ps_mean = np.mean(ps_arr, axis=0)
+    ps_std = np.std(ps_arr, axis=0) / transfer
+    return signed_chi2((Pk / transfer)[use], ps_mean[use], ps_std[use])
 
 
-def get_ps_1d2d_chi2(map, rms, n_k, d_th, dz, is_feed=False):
+def get_ps_1d2d_chi2(map, rms, n_k, d_th, dz):
+    """Chi2 of the frequency (1D) and angular (2D) power spectra of a map against white noise.
 
-    where = np.where(rms > 0)
+    Returns (chi2_1D, chi2_2D). chi2_2D is NaN if fewer than 2 k bins have power.
+    """
+    seen = rms > 0
     k_bin_edges = np.logspace(-1.45, np.log10(0.1), n_k)
     w = np.zeros_like(rms)
-    w[where] = 1 / rms[where] ** 2
+    w[seen] = 1 / rms[seen] ** 2
 
-    Pk_1D, Pk, k, nmodes = compute_power_spec1d_2d(w * map, k_bin_edges, d_th, d_th, dz)
-
-    where = np.where(Pk > 0)
-
-    n_sim = 100  # 20
-    ps_arr = np.zeros((n_sim, n_k - 1))
-    ps_arr_1D = np.zeros((n_sim, len(Pk_1D)))
-    for l in range(n_sim):
+    Pk_1D, Pk = compute_power_spec1d_2d(w * map, k_bin_edges, d_th, d_th, dz)[:2]
+    use = Pk > 0
+    ps_arr = np.zeros((100, n_k - 1))
+    ps_arr_1D = np.zeros((100, len(Pk_1D)))
+    for l in range(100):
         map_n = np.random.randn(*rms.shape) * rms
-        ps_arr_1D[l], ps_arr[l] = compute_power_spec1d_2d(
-            w * map_n, k_bin_edges, d_th, d_th, dz
-        )[:2]
+        ps_arr_1D[l], ps_arr[l] = compute_power_spec1d_2d(w * map_n, k_bin_edges, d_th, d_th, dz)[:2]
 
-    transfer = 1.0  # / np.exp((0.055/k) ** 2.5)  # 6.7e5 / np.exp((0.055/k) ** 2.5)#1.0 / np.exp((0.03/k) ** 2)   ######## Needs to be tested!
-
-    ps_mean = np.mean(ps_arr, axis=0)
-    ps_1D_mean = np.mean(ps_arr_1D, axis=0)
-
-    ps_std = np.std(ps_arr, axis=0) / transfer
-    Pk = Pk / transfer
-
-    ps_1D_std = np.std(ps_arr_1D, axis=0)
-
-    n_chi2 = len(Pk[where])
-
-    chi = np.sum(((Pk[where] - ps_mean[where]) / ps_std[where]) ** 3)
-    chi2 = np.sign(chi) * np.abs(
-        (np.sum(((Pk[where] - ps_mean[where]) / ps_std[where]) ** 2) - n_chi2)
-        / np.sqrt(2 * n_chi2)
-    )
-
-    n_chi2_1D = len(Pk_1D)
-    chi_1D = np.sum(((Pk_1D - ps_1D_mean) / ps_1D_std) ** 3)
-
-    chi2_1D = np.sign(chi_1D) * np.abs(
-        (np.sum(((Pk_1D - ps_1D_mean) / ps_1D_std) ** 2) - n_chi2_1D)
-        / np.sqrt(2 * n_chi2_1D)
-    )
-    if n_chi2 < 2:
+    chi2_1D = signed_chi2(Pk_1D, np.mean(ps_arr_1D, axis=0), np.std(ps_arr_1D, axis=0))
+    if np.sum(use) < 2:
         return chi2_1D, np.nan
-    return chi2_1D, chi2
+    return chi2_1D, signed_chi2(Pk[use], np.mean(ps_arr, axis=0)[use], np.std(ps_arr, axis=0)[use])
 
 
-def get_patch_info(path):
+def get_patch_info(path: str) -> dict:
+    """Read the patch definition file: field name -> [ra, dec, radius, ..., pixel size, ...]."""
     with open(path, "r") as f:
-        lines = f.read().splitlines()
-        my_list = [[x for x in line.split()] for line in lines]
-        my_dict = {y[0]: y[1:7] for y in my_list[:-1]}
-    return my_dict
-
-
-def save_data_2_h5(params, scan_list, scan_data, fieldname, runid):
-    filename = data_folder + "scan_data_" + id_string + fieldname + ".h5"
-    f1 = h5py.File(filename, "w")
-    f1.create_dataset("scan_list", data=scan_list)
-    f1.create_dataset("scan_data", data=scan_data)
-    dt = h5py.special_dtype(vlen=str)
-    stats_list_arr = np.array(stats_list, dtype=dt)
-    f1.create_dataset("stats_list", data=stats_list_arr)
-    f1.create_dataset("runID", data=runid)
-    for key in vars(params):  # Writing entire parameter file to separate hdf5 group.
-        if getattr(params, key) == None:  # hdf5 didn't like the None type.
-            f1[f"params/{key}"] = "None"
-        else:
-            f1[f"params/{key}"] = getattr(params, key)
-    f1.close()
-    return filename
-
-
-def get_max_runID(folder):
-    file_list = os.listdir(folder)
-    file_list = [i for i in file_list if "param" in i]
-    runid_list = [int(i[:-4].split("_")[-1]) for i in file_list]
-    if len(runid_list) == 0:
-        maxid = 0
-    else:
-        maxid = np.max(np.array(runid_list))
-    return maxid
+        lines = [line.split() for line in f.read().splitlines()]
+    return {line[0]: line[1:7] for line in lines[:-1]}
 
 
 if __name__ == "__main__":
     comm = MPI.COMM_WORLD
     Nproc = comm.Get_size()
     rank = comm.Get_rank()
+    if Nproc < 2:
+        raise ValueError("make_scan_data.py needs at least 2 MPI processes (one master and one or more workers).")
 
     from l2gen_argparser import parser
     params = parser.parse_args()
@@ -2057,17 +1118,18 @@ if __name__ == "__main__":
 
     fields = read_runlist(params)
     patch_info = get_patch_info(params.patch_definition_file)
-    weather_filepath = params.weather_filepath
-    observerlog_blacklist_filepath = params.observerlog_blacklist_filepath
-    data_folder = params.accept_data_folder
+    weather_list = np.loadtxt(params.weather_filepath)
+    obslog_blacklist = np.load(params.observerlog_blacklist_filepath)
     id_string = params.accept_data_id_string + "_" if params.accept_data_id_string else ""
-
-    copy_folder = data_folder + "parameter_copies/"
-    os.makedirs(copy_folder, exist_ok=True)
-    runid = get_max_runID(copy_folder) + 1
 
     for fieldname in fields:
         scan_list, scan_data = get_scan_data(params, fields, fieldname)
         if rank == 0:
-            filename = save_data_2_h5(params, scan_list, scan_data, fieldname, runid)
+            filename = params.accept_data_folder + "scan_data_" + id_string + fieldname + ".h5"
+            with h5py.File(filename, "w") as my_file:
+                my_file["scan_list"] = scan_list
+                my_file["scan_data"] = scan_data
+                my_file["stats_list"] = np.array(stats_list, dtype=h5py.special_dtype(vlen=str))
+                for key, value in vars(params).items():  # hdf5 cannot store None
+                    my_file[f"params/{key}"] = "None" if value is None else value
             print(f"Saved scan data to {filename}")
