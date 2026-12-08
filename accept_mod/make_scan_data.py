@@ -735,11 +735,9 @@ def move_to_frame(ang_cent, ang):
 def pad_nans(tod):
     """Replace each NaN by random noise with the mean and std of the 10 samples on each side."""
     n_pad = 10
-    nan_indices = np.argwhere(np.isnan(tod))
-
-    for nan_index in nan_indices:
-        start_ind = int(max([nan_index - n_pad, 0]))
-        end_ind = int(min(([nan_index + n_pad, len(tod) - 1])))
+    for nan_index in np.flatnonzero(np.isnan(tod)):
+        start_ind = max(nan_index - n_pad, 0)
+        end_ind = min(nan_index + n_pad, len(tod) - 1)
         mean = np.nanmean(tod[start_ind:end_ind])
         std = np.nanstd(tod[start_ind:end_ind])
         tod[nan_index] = mean + np.random.randn() * std
